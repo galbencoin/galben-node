@@ -1,0 +1,259 @@
+// Package ledger coordinates local validation, durable fork choice and mining.
+package ledger
+
+import (
+	"errors"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"galben.org/node/internal/block"
+	"galben.org/node/internal/config"
+	"galben.org/node/internal/genesis"
+	"galben.org/node/internal/identity"
+	"galben.org/node/internal/mempool"
+	"galben.org/node/internal/mining"
+	"galben.org/node/internal/protocol"
+	"galben.org/node/internal/state"
+	"galben.org/node/internal/storage/disk"
+	"galben.org/node/internal/transaction"
+	"galben.org/node/internal/validation"
+)
+
+// Fetch supplies missing historical bytes, never trusted state. It must not
+// call back into this ledger while a branch is being reconstructed.
+type Fetch func(state.Hash) ([]byte, error)
+type Ledger struct {
+	mu              sync.RWMutex
+	cfg             config.Config
+	db              *disk.Store
+	initial, active *state.View
+	validator       *validation.Validator
+	queue           *validation.Pending
+	pool            *mempool.Pool
+	fetch           Fetch
+	now             func() uint64
+	pending         map[state.Hash]uint64
+	sequence        uint64
+	busy            atomic.Int32
+	stop, done      chan struct{}
+	closed, dirty   bool
+	checkpoint      *state.View
+	maintenanceErr  error
+}
+
+func Open(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, clock func() uint64) (*Ledger, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	initial, err := genesis.InitializeGenesisState(net, raw)
+	if err != nil {
+		return nil, err
+	}
+	db, err := disk.Open(c, net)
+	if err != nil {
+		return nil, err
+	}
+	success := false
+	defer func() {
+		if !success {
+			db.Close()
+		}
+	}()
+	active, err := db.Restore()
+	if errors.Is(err, disk.ErrMissing) {
+		var g block.Block
+		if err = g.UnmarshalBinary(raw); err != nil {
+			return nil, err
+		}
+		if err = db.Save(&g, nil, initial); err != nil {
+			return nil, err
+		}
+		if err = db.Activate(state.Hash{}, initial); err != nil {
+			return nil, err
+		}
+		active = initial
+	} else if err != nil {
+		return nil, err
+	}
+	if _, err = db.Block(initial.Tip()); err != nil {
+		return nil, err
+	}
+	if _, err = db.Block(active.Tip()); err != nil {
+		return nil, err
+	}
+	validator, err := validation.New(c.Validation)
+	if err != nil {
+		return nil, err
+	}
+	if clock == nil {
+		clock = func() uint64 { return uint64(time.Now().Unix()) }
+	}
+	l := &Ledger{cfg: c, db: db, initial: initial, active: active, validator: validator, queue: validator.NewPending(clock), pool: mempool.New(validator, active, c.MempoolMiB*config.MiB), fetch: fetch, now: clock, pending: map[state.Hash]uint64{}, stop: make(chan struct{}), done: make(chan struct{}), dirty: true}
+	success = true
+	go l.background()
+	return l, nil
+}
+
+func (l *Ledger) background() {
+	defer close(l.done)
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-l.stop:
+			return
+		case <-tick.C:
+			l.maintain()
+		}
+	}
+}
+
+func (l *Ledger) maintain() {
+	if l.busy.Load() != 0 || !l.mu.TryLock() {
+		return
+	}
+	defer l.mu.Unlock()
+	if l.closed {
+		return
+	}
+	if l.checkpoint != nil {
+		if l.checkpoint == l.active {
+			if err := l.db.Snapshot(l.active); err != nil {
+				l.maintenanceErr = err
+				return
+			}
+		}
+		l.checkpoint = nil
+	}
+	if !l.dirty {
+		return
+	}
+	interrupted := false
+	busy := func() bool { interrupted = interrupted || l.busy.Load() != 0; return interrupted }
+	if err := l.db.Prune(busy); err != nil {
+		if errors.Is(err, disk.ErrBusy) {
+			return
+		}
+		l.maintenanceErr = err
+		return
+	}
+	l.dirty = interrupted
+}
+
+func (l *Ledger) MaintenanceError() error {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.maintenanceErr
+}
+
+func (l *Ledger) Close() error {
+	l.busy.Add(1)
+	defer l.busy.Add(-1)
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		<-l.done
+		return nil
+	}
+	l.closed = true
+	close(l.stop)
+	err := l.db.Close()
+	l.mu.Unlock()
+	<-l.done
+	return err
+}
+
+func (l *Ledger) View() *state.View { l.mu.RLock(); defer l.mu.RUnlock(); return l.active }
+func (l *Ledger) Block(id state.Hash) ([]byte, error) {
+	l.busy.Add(1)
+	defer l.busy.Add(-1)
+	return l.db.Block(id)
+}
+
+func (l *Ledger) Record(id state.Hash) (disk.Record, error) {
+	l.busy.Add(1)
+	defer l.busy.Add(-1)
+	return l.db.Record(id)
+}
+
+func (l *Ledger) ActiveHash(height uint64) (state.Hash, error) {
+	l.busy.Add(1)
+	defer l.busy.Add(-1)
+	return l.db.ActiveHash(height)
+}
+
+func (l *Ledger) Movements(a state.Address) ([]disk.Location, error) {
+	l.busy.Add(1)
+	defer l.busy.Add(-1)
+	return l.db.Movements(a)
+}
+
+func (l *Ledger) Transaction(id state.ID) (transaction.Transaction, error) {
+	l.busy.Add(1)
+	defer l.busy.Add(-1)
+	return l.db.Transaction(id)
+}
+
+func (l *Ledger) Add(tx transaction.Transaction) validation.Result {
+	l.busy.Add(1)
+	defer l.busy.Add(-1)
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.closed {
+		return validation.Result{Err: disk.ErrClosed}
+	}
+	return l.pool.Add(tx, l.now())
+}
+
+func (l *Ledger) Transactions() ([]transaction.Transaction, error) {
+	l.busy.Add(1)
+	defer l.busy.Add(-1)
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.closed {
+		return nil, disk.ErrClosed
+	}
+	items, _, err := l.pool.Snapshot(l.active.Tip())
+	return items, err
+}
+
+func (l *Ledger) Build(pk identity.PublicKey, reward identity.Address, stakes []*transaction.StakeDeposit) (*mining.Job, error) {
+	l.busy.Add(1)
+	defer l.busy.Add(-1)
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.closed {
+		return nil, disk.ErrClosed
+	}
+	return mining.Build(l.active, l.pool, pk, reward, stakes, l.now())
+}
+
+func (l *Ledger) Refresh(j *mining.Job) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.closed || j == nil || j.Refresh(l.active, l.pool, l.now(), l.cfg.MiningRefresh)
+}
+
+func (l *Ledger) Complete(job *mining.Job, nonce mining.Nonce, signer block.Signer) ([]byte, validation.Result) {
+	l.busy.Add(1)
+	defer l.busy.Add(-1)
+	if job == nil {
+		return nil, validation.Result{Err: block.ErrFormat}
+	}
+	l.mu.RLock()
+	parent, closed := l.active, l.closed
+	l.mu.RUnlock()
+	if closed {
+		return nil, validation.Result{Err: disk.ErrClosed}
+	}
+	raw, err := job.Complete(nonce, parent, l.validator, signer, l.now())
+	if err != nil {
+		return nil, validation.Result{Err: err}
+	}
+	r := l.submit(raw, parent)
+	if r.Status != validation.PendingActivation && r.Status != validation.Valid {
+		return nil, r
+	}
+	return raw, r
+}

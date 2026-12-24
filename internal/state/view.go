@@ -54,6 +54,7 @@ type headerRecord struct {
 }
 
 type View struct {
+	changed map[string]struct{}
 	config  protocol.NetworkConfig
 	height  uint64
 	tip     Hash

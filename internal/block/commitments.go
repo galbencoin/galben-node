@@ -40,8 +40,17 @@ func (body Body) MerkleRoot(ctx *transaction.Context) ([MerkleRootSize]byte, err
 	return level[0], nil
 }
 
+// Signer is implemented by a local private key or an external signing service.
+type Signer interface {
+	PublicKey() identity.PublicKey
+	Sign([]byte, string) (identity.Signature, error)
+}
+
 // Sign refuses to change a mined header. Prepare the root and count before mining.
-func (b *Block) Sign(id ChainID, key *identity.PrivateKey) error {
+func (b *Block) Sign(id ChainID, key Signer) error {
+	if sk, ok := key.(*identity.PrivateKey); key == nil || ok && !sk.Valid() {
+		return identity.ErrSignature
+	}
 	if err := b.checkRoot(id); err != nil {
 		return err
 	}

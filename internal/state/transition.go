@@ -90,6 +90,8 @@ func (v *View) Prepare(b *block.Block) (*Transition, error) {
 		return nil, err
 	}
 	next := *v
+	next.changed = make(map[string]struct{})
+	next.records = tracked{v.records, next.changed}
 	next.totals = v.totals.copy()
 	if err := next.mature(b.Header.Height); err != nil {
 		return nil, err
@@ -198,5 +200,6 @@ func (t *Transition) Finish() (*ChangeSet, error) {
 	v.headers = v.headers.Put(heightKey(h), &headerRecord{b.Header, b.Hash})
 	v.records = v.records.Put(feeKey(h), t.fees)
 	v.cleanup(block.MaxTransactionsPerBlock)
+	v.records = v.records.(tracked).View
 	return &ChangeSet{before: t.parent, after: v}, nil
 }

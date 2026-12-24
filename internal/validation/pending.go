@@ -288,3 +288,49 @@ func (q *Pending) Retire(parent state.Hash) {
 		}
 	}
 }
+
+// Release lets a candidate be retried after a failed storage commit.
+func (q *Pending) Release(id state.Hash) { q.mu.Lock(); defer q.mu.Unlock(); delete(q.delivered, id) }
+func (q *Pending) HasParent(id state.Hash) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for k := range q.ready {
+		if k.parent == id {
+			return true
+		}
+	}
+	for _, e := range q.future {
+		if e.owner.parent == id {
+			return true
+		}
+	}
+	return false
+}
+
+// DeferContext shares the bounded future-frame budget. Unverified frames
+// receive neither a producer slot nor arrival priority.
+func (q *Pending) DeferContext(raw []byte) Result {
+	if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize {
+		return failure(block.ErrFormat)
+	}
+	var h block.Header
+	if err := h.UnmarshalBinary(raw[block.HashSize : block.HashSize+block.HeaderSize]); err != nil {
+		return failure(err)
+	}
+	hash, err := h.Hash()
+	if err != nil || hash != state.Hash(raw[:block.HashSize]) || h.Height == 0 {
+		return failure(block.ErrHash)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.future[hash] != nil {
+		return Result{Status: Duplicate}
+	}
+	l := q.validator.limits
+	if len(q.future) >= l.MaxFutureBlocks || uint64(len(raw)) > l.MaxPendingBlocksMemory-q.used {
+		return Result{Status: ResourceLimit, Err: ErrCapacity}
+	}
+	q.future[hash] = &entry{raw: bytes.Clone(raw), owner: owner(&h), hash: hash, activation: h.Timestamp}
+	q.used += uint64(len(raw))
+	return Result{Status: MissingContext, Err: state.ErrContext}
+}
