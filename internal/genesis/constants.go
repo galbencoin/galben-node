@@ -9,10 +9,10 @@ import (
 const (
 	// Genesis height and equal issuances in minimum units.
 	Height           = 0
-	TotalAmount      = 1_000 * monetary.UnitsPerCoin
-	TransactionCount = 10
-	InitialAmount    = TotalAmount / TransactionCount
+	TotalAmount      = monetary.GenesisTotalAmount
+	TransactionCount = monetary.GenesisTransactionCount
+	InitialAmount    = monetary.GenesisInitialAmount
 
 	// Serialized genesis block size in bytes.
-	BlockSize = block.FixedSize + TransactionCount * transaction.GenesisIssuanceSize
+	BlockSize = block.FixedSize + TransactionCount*transaction.GenesisIssuanceSize
 )

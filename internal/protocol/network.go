@@ -15,10 +15,7 @@ const (
 
 // Consensus holds the parameters calibrated per network. The remaining
 // version 1 rules are fixed by their respective protocol packages.
-type Consensus struct {
-	BaseDifficulty           uint64
-	DifficultyGrowthInterval uint64
-}
+type Consensus = pow.Parameters
 
 // NetworkConfig describes an existing network, after genesis creation.
 type NetworkConfig struct {
