@@ -22,7 +22,7 @@ const (
 
 	// Fee limits in minimum units for transfers and stake deposits.
 	MinimumFee = 1
-	MaximumFee = 4_000
+	MaximumFee = 10_000
 
 	// Recipient limits for batch transfers.
 	MinBatchRecipients          = 2
@@ -47,7 +47,7 @@ const (
 
 	// Serialized sizes in bytes for the remaining operations.
 	RewardPaymentSize     = PrefixSize + RecipientSize
-	StakeDepositSize      = PrefixSize + identity.PublicKeySize + 2 * monetary.AmountSize + identity.SignatureSize
+	StakeDepositSize      = PrefixSize + identity.PublicKeySize + 2*monetary.AmountSize + identity.SignatureSize
 	GenesisIssuanceSize   = PrefixSize + GenesisSaltSize + monetary.AmountSize
 	GenesisWithdrawalSize = PrefixSize + TimestampSize + HashSize + RecipientSize
 )
