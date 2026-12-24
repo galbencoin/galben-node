@@ -61,12 +61,13 @@ type item struct {
 	Failures               int
 }
 type Book struct {
-	mu    sync.Mutex
-	path  string
-	limit int
-	items map[peer.ID]item
-	seeds []peer.AddrInfo
-	DHT   *dht.IpfsDHT
+	mu     sync.Mutex
+	saveMu sync.Mutex
+	path   string
+	limit  int
+	items  map[peer.ID]item
+	seeds  []peer.AddrInfo
+	DHT    *dht.IpfsDHT
 }
 
 func Open(ctx context.Context, h host.Host, dir string, c protocol.NetworkConfig, limit int) (*Book, error) {
@@ -134,8 +135,9 @@ func (b *Book) trim() {
 	}
 }
 func (b *Book) Save() error {
+	b.saveMu.Lock()
+	defer b.saveMu.Unlock()
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.trim()
 	list := make([]item, 0, len(b.items))
 	for _, v := range b.items {
@@ -143,6 +145,7 @@ func (b *Book) Save() error {
 			list = append(list, v)
 		}
 	}
+	b.mu.Unlock()
 	raw, e := json.Marshal(list)
 	if e != nil {
 		return e

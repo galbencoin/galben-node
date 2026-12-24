@@ -82,11 +82,14 @@ func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay id
 		seen[id] = true
 		extra = append(extra, &stake)
 	}
-	entries, rev, err := pool.Snapshot(parent.Tip())
+	entries, rev, err := pool.Candidates(parent.Tip())
 	if err != nil {
 		return nil, err
 	}
-	extra = selectBody(parent, entries, extra, now)
+	extra, err = selectFrom(parent, entries.Next, extra, now, block.MaxTransactionsPerBlock-block.RewardPaymentCount-len(extra))
+	if err != nil {
+		return nil, err
+	}
 	fees, err := transaction.TotalFees(extra)
 	if err != nil {
 		return nil, err
@@ -137,6 +140,22 @@ func Build(parent *state.View, pool *mempool.Pool, pk identity.PublicKey, pay id
 
 // Complete never accepts a block, target or digest supplied by the worker.
 func (j *Job) Complete(nonce Nonce, parent *state.View, v *validation.Validator, signer block.Signer, now uint64) ([]byte, error) {
+	raw, err := j.Seal(nonce, parent, signer, now)
+	if err != nil {
+		return nil, err
+	}
+	r := v.ValidateBytes(parent, raw, now)
+	if r.Err != nil {
+		return nil, r.Err
+	}
+	if r.Status != validation.Valid && r.Status != validation.PendingActivation {
+		return nil, errors.New("candidate not ready")
+	}
+	return raw, nil
+}
+
+// Seal signs the candidate. The caller must validate the returned frame.
+func (j *Job) Seal(nonce Nonce, parent *state.View, signer block.Signer, now uint64) ([]byte, error) {
 	b := j.candidate
 	if parent == nil || parent.Config() != j.network || parent.Tip() != b.Header.PreviousBlockHash {
 		return nil, state.ErrParent
@@ -161,13 +180,6 @@ func (j *Job) Complete(nonce Nonce, parent *state.View, v *validation.Validator,
 	}
 	if err = b.Sign(j.network.ChainID, signer); err != nil {
 		return nil, err
-	}
-	r := v.ValidateBlock(parent, &b, now)
-	if r.Err != nil {
-		return nil, r.Err
-	}
-	if r.Status != validation.Valid && r.Status != validation.PendingActivation {
-		return nil, errors.New("candidate not ready")
 	}
 	return b.MarshalBinary()
 }

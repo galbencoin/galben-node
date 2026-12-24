@@ -77,6 +77,23 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 	if s.Earliest() != 0 {
 		t.Fatal("initial suffix")
 	}
+	generation := s.generation
+	check(t, s.Activate(v.Tip(), views[2]))
+	if _, err := s.ActiveHash(3); !errors.Is(err, ErrMissing) || generation != s.generation || len(s.alternatives) != 3 {
+		t.Fatal("short rollback")
+	}
+	check(t, s.Close())
+	s = must(Open(c, net))
+	restored := must(s.Restore())
+	check(t, restored.Audit())
+	if !bytes.Equal(restored.Metadata(), views[2].Metadata()) || len(s.alternatives) != 3 {
+		t.Fatal("rollback recovery")
+	}
+	check(t, s.Activate(restored.Tip(), v))
+	if generation != s.generation || len(s.alternatives) != 0 {
+		t.Fatal("short extension")
+	}
+	check(t, must(s.Restore()).Audit())
 	limit := s.used - 1
 	check(t, s.prune(limit, func() bool { return true }))
 	if s.used != limit+1 {

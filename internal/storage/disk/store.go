@@ -76,22 +76,23 @@ func decode(raw []byte) (Record, error) {
 }
 
 type Store struct {
-	mu                 sync.RWMutex
-	db                 *pebble.DB
-	root               string
-	cfg                config.Config
-	net                protocol.NetworkConfig
-	files, undo        *blockfile.Files
-	generation         byte
-	tip                Hash
-	initialized        bool
-	used               uint64
-	live               map[Hash]liveRecord
-	alternatives       map[Hash]liveRecord
-	dirty              map[segment]bool
-	shrinking          bool
-	earliest, sequence uint64
-	intents            map[Hash]uint64
+	segmentKnown, segmentSide bool
+	mu                        sync.RWMutex
+	db                        *pebble.DB
+	root                      string
+	cfg                       config.Config
+	net                       protocol.NetworkConfig
+	files, undo               *blockfile.Files
+	generation                byte
+	tip                       Hash
+	initialized               bool
+	used                      uint64
+	live                      map[Hash]liveRecord
+	alternatives              map[Hash]liveRecord
+	dirty                     map[segment]bool
+	shrinking                 bool
+	earliest, sequence        uint64
+	intents                   map[Hash]uint64
 }
 
 func key(prefix byte, h Hash) []byte  { return append([]byte{prefix}, h[:]...) }
@@ -183,11 +184,15 @@ func (s *Store) Undo(hash Hash) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(r.Undo) == 0 {
+	return s.readUndo(r.Undo)
+}
+
+func (s *Store) readUndo(refs []blockfile.Ref) ([]byte, error) {
+	if len(refs) == 0 {
 		return nil, ErrMissing
 	}
 	var data []byte
-	for _, ref := range r.Undo {
+	for _, ref := range refs {
 		part, e := s.undo.Read(ref)
 		if e != nil {
 			return nil, e
@@ -294,6 +299,7 @@ func (s *Store) recover() error {
 	}
 	endsCheck, revCheck := map[uint64]uint64{}, map[uint64]uint64{}
 	ends, rev := map[uint64]uint64{}, map[uint64]uint64{}
+	candidates := make(map[Hash]struct{})
 	err = s.scan([]byte{'B'}, func(k, v []byte) error {
 		r, e := decode(v)
 		if e != nil {
@@ -323,19 +329,32 @@ func (s *Store) recover() error {
 		if r.Header.Height != 0 {
 			s.used += r.Size()
 			if r.Body.Length != 0 {
-				active, e := s.active(r.Header.Height)
-				if e != nil && !errors.Is(e, ErrMissing) {
-					return e
-				}
-				if active != hash {
-					s.alternatives[hash] = s.live[hash]
-				}
+				candidates[hash] = struct{}{}
 			}
 		}
 		return nil
 	})
 	if err != nil {
 		return err
+	}
+	// Stream the active height index once instead of a lookup per body.
+	if s.initialized {
+		if err = s.scan([]byte{'H' + s.generation}, func(k, data []byte) error {
+			if len(k) != 9 || len(data) != len(Hash{}) {
+				return blockfile.ErrCorrupt
+			}
+			id := Hash(data)
+			if r, ok := s.live[id]; ok && r.height != binary.BigEndian.Uint64(k[1:]) {
+				return blockfile.ErrCorrupt
+			}
+			delete(candidates, id)
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	for id := range candidates {
+		s.alternatives[id] = s.live[id]
 	}
 	for _, r := range s.live {
 		endsCheck[r.body.File] += r.body.Length + blockfile.HeaderSize
@@ -442,11 +461,13 @@ func (s *Store) Stage(b *block.Block, parent, next *state.View, complete bool) e
 	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
-	if b.Header.Height == 0 || b.Header.PreviousBlockHash != s.tip {
-		s.files.Rotate()
-		s.undo.Rotate()
-		defer s.files.Rotate()
-		defer s.undo.Rotate()
+	if r.Body.Length == 0 || parent != nil && len(r.Undo) == 0 {
+		side := b.Header.PreviousBlockHash != s.tip
+		if !s.segmentKnown || side != s.segmentSide || b.Header.Height == 0 {
+			s.files.Rotate()
+			s.undo.Rotate()
+		}
+		s.segmentKnown, s.segmentSide = b.Header.Height != 0, side
 	}
 	if r.Body.Length == 0 {
 		r.Body, err = s.files.Append(raw)

@@ -127,13 +127,21 @@ func (t *Transport) Wrap(ctx context.Context, s network.Stream) *Stream {
 }
 func (s *Stream) Read(b []byte) (int, error) {
 	b = b[:min(65536, len(b))]
-	if e := s.t.down.WaitN(s.ctx, len(b)); e != nil {
-		return 0, e
+	deadline := s.deadline
+	idle := time.Now().Add(time.Duration(s.t.cfg.BlockDownloadIdleTimeoutSeconds) * time.Second)
+	if deadline.IsZero() || idle.Before(deadline) {
+		deadline = idle
 	}
-	if idle := time.Now().Add(time.Duration(s.t.cfg.BlockDownloadIdleTimeoutSeconds) * time.Second); idle.Before(s.deadline) {
-		s.SetReadDeadline(idle)
+	if err := s.SetReadDeadline(deadline); err != nil {
+		return 0, err
 	}
-	return s.Stream.Read(b)
+	n, err := s.Stream.Read(b)
+	if n > 0 {
+		if waitErr := s.t.down.WaitN(s.ctx, n); waitErr != nil {
+			return 0, errors.Join(err, waitErr)
+		}
+	}
+	return n, err
 }
 func (s *Stream) Write(b []byte) (int, error) {
 	total := 0

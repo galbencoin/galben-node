@@ -54,48 +54,71 @@ func selectBody(v *state.View, entries []transaction.Transaction, stakes block.B
 }
 
 func selectSlots(v *state.View, entries []transaction.Transaction, stakes block.Body, ts uint64, slots int) block.Body {
-	const maxPasses = 16
-	transfers := make([]payment, 0, min(slots, len(entries)))
-	var withdrawals []payment
-	reserves := map[state.ID]*big.Int{}
-	for _, tx := range entries {
-		if transaction.ValidateInBlock(tx, ts, v.Height()+1) != nil {
-			continue
+	var transferIndex, withdrawalIndex int
+	next := func(withdrawal bool) (transaction.Transaction, error) {
+		i := &transferIndex
+		if withdrawal {
+			i = &withdrawalIndex
 		}
-		if w, ok := tx.(*transaction.GenesisWithdrawal); ok {
-			if len(withdrawals) >= slots {
-				continue
+		for *i < len(entries) {
+			tx := entries[*i]
+			(*i)++
+			_, ok := tx.(*transaction.GenesisWithdrawal)
+			if ok == withdrawal {
+				return tx, nil
 			}
-			left := reserves[w.GenesisTransactionHash]
-			if left == nil {
-				n, _ := v.Reserve(w.GenesisTransactionHash)
-				left = n.Units()
-				reserves[w.GenesisTransactionHash] = left
-			}
-			if left.Cmp(w.Amount.Units()) < 0 {
-				continue
-			}
-			left.Sub(left, w.Amount.Units())
-			withdrawals = append(withdrawals, describe(tx))
-		} else if len(transfers) < maxPasses*slots {
-			transfers = append(transfers, describe(tx))
 		}
+		return nil, nil
 	}
-	reserved := min(slots, block.MaxTransactionsPerBlock*config.GenesisWithdrawalReservedPercent/100, len(withdrawals))
-	selected := make([]payment, 0, min(slots, len(entries)))
-	selected = append(selected, withdrawals[:reserved]...)
-	withdrawals = withdrawals[reserved:]
+	body, _ := selectFrom(v, next, stakes, ts, slots)
+	return body
+}
+
+func selectFrom(v *state.View, next func(bool) (transaction.Transaction, error), stakes block.Body, ts uint64, slots int) (block.Body, error) {
+	const maxPasses = 16
+	var selected []payment
+	reserves := map[state.ID]*big.Int{}
+	fill := func(withdrawal bool, limit int) error {
+		for len(selected) < limit {
+			tx, err := next(withdrawal)
+			if err != nil || tx == nil {
+				return err
+			}
+			if transaction.ValidateInBlock(tx, ts, v.Height()+1) != nil {
+				continue
+			}
+			if w, ok := tx.(*transaction.GenesisWithdrawal); ok {
+				left := reserves[w.GenesisTransactionHash]
+				if left == nil {
+					n, _ := v.Reserve(w.GenesisTransactionHash)
+					left = n.Units()
+					reserves[w.GenesisTransactionHash] = left
+				}
+				if left.Cmp(w.Amount.Units()) < 0 {
+					continue
+				}
+				left.Sub(left, w.Amount.Units())
+			}
+			selected = append(selected, describe(tx))
+		}
+		return nil
+	}
+	reserved := min(slots, block.MaxTransactionsPerBlock*config.GenesisWithdrawalReservedPercent/100)
+	if err := fill(true, reserved); err != nil {
+		return nil, err
+	}
 	var rejected []payment
 	// Each pass consumes new candidates. Retry displaced payments once
 	// with the credits supplied by later transfers and withdrawals.
 	for pass := 0; pass < maxPasses && len(selected) < slots; pass++ {
-		n := min(len(transfers), slots-len(selected))
-		selected = append(selected, transfers[:n]...)
-		transfers = transfers[n:]
-		w := min(len(withdrawals), slots-len(selected))
-		selected = append(selected, withdrawals[:w]...)
-		withdrawals = withdrawals[w:]
-		if n+w == 0 && pass > 0 {
+		before := len(selected)
+		if err := fill(false, slots); err != nil {
+			return nil, err
+		}
+		if err := fill(true, slots); err != nil {
+			return nil, err
+		}
+		if len(selected) == before && pass > 0 {
 			break
 		}
 		selected = settle(v, stakes, selected, &rejected)
@@ -106,7 +129,7 @@ func selectSlots(v *state.View, entries []transaction.Transaction, stakes block.
 	}
 	// Preserve the template order of transfers followed by withdrawals.
 	sort.SliceStable(selected, func(i, j int) bool { return !selected[i].withdrawal && selected[j].withdrawal })
-	return ordered(stakes, selected)
+	return ordered(stakes, selected), nil
 }
 
 func settle(v *state.View, stakes block.Body, selected []payment, rejected *[]payment) []payment {

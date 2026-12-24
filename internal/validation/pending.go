@@ -28,6 +28,7 @@ type entry struct {
 	order, activation uint64
 	work              *big.Int
 	claimed           bool
+	expires           uint64
 }
 type reservation struct {
 	hash                        state.Hash
@@ -43,17 +44,21 @@ func (r reservation) live(now uint64) bool {
 // Pending keeps immutable wire frames, not unbounded provisional account trees.
 // Each queue belongs to one network. The clock returns current Unix seconds.
 type Pending struct {
-	mu        sync.Mutex
-	validator *Validator
-	now       func() uint64
-	elapsed   func() uint64
-	spent     map[producer]bool
-	seq, used uint64
-	ready     map[producer]*entry
-	future    map[state.Hash]*entry
-	reserved  map[producer]reservation
-	waits     map[state.Hash]producer
-	delivered map[state.Hash]state.Hash
+	local       *entry
+	localParent *state.View
+	localResult Result
+	mu          sync.Mutex
+	validator   *Validator
+	now         func() uint64
+	elapsed     func() uint64
+	spent       map[producer]bool
+	families    map[state.Hash]uint64
+	seq, used   uint64
+	ready       map[producer]*entry
+	future      map[state.Hash]*entry
+	reserved    map[producer]reservation
+	waits       map[state.Hash]producer
+	delivered   map[state.Hash]state.Hash
 }
 
 func (v *Validator) NewPending(now func() uint64) *Pending {
@@ -61,7 +66,7 @@ func (v *Validator) NewPending(now func() uint64) *Pending {
 		now = func() uint64 { return uint64(time.Now().Unix()) }
 	}
 	start := time.Now()
-	return &Pending{elapsed: func() uint64 { return uint64(time.Since(start)) }, spent: make(map[producer]bool),
+	return &Pending{elapsed: func() uint64 { return uint64(time.Since(start)) }, spent: make(map[producer]bool), families: make(map[state.Hash]uint64),
 		validator: v, now: now,
 		ready:     make(map[producer]*entry),
 		future:    make(map[state.Hash]*entry),
@@ -107,10 +112,11 @@ func (q *Pending) ReserveArrival(h block.Header, hash state.Hash, a Arrival) boo
 		return false
 	}
 	r := reservation{hash, work, a.order, a.received, h.ActivationTimestamp, true}
-	q.spent[k] = true
 	if !r.live(q.elapsed()) {
 		return false
 	}
+	q.spent[k] = true
+	q.families[k.parent] = q.elapsed()
 	q.reserved[k] = r
 	return true
 }
@@ -120,6 +126,36 @@ func (q *Pending) expire() {
 	for k, r := range q.reserved {
 		if !r.live(now) {
 			delete(q.reserved, k)
+		}
+	}
+}
+
+const (
+	familyIdle      = 5 * time.Minute
+	contextLifetime = 15 * time.Minute
+)
+
+// Sweep only discards unverified frames lacking context. A family retains
+// its non-renewal marks throughout any active reservation or queued work.
+func (q *Pending) Sweep() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.expire()
+	now := q.elapsed()
+	for id, e := range q.future {
+		if !e.claimed && e.expires != 0 && now >= e.expires {
+			delete(q.future, id)
+			q.used -= uint64(len(e.raw))
+		}
+	}
+	for parent, last := range q.families {
+		if now-last >= uint64(familyIdle) && !q.hasParent(parent) {
+			delete(q.families, parent)
+		}
+	}
+	for k := range q.spent {
+		if _, ok := q.families[k.parent]; !ok {
+			delete(q.spent, k)
 		}
 	}
 }
@@ -142,6 +178,15 @@ func (q *Pending) Stats() (pending, future int, wireBytes uint64) {
 // Submit validates outside the queue lock. Only fully validated blocks can
 // occupy a producer's slot. Future frames have no priority or slot rights.
 func (q *Pending) Submit(parent *state.View, raw []byte) Result {
+	return q.submit(parent, raw, false)
+}
+
+// SubmitLocal retains at most one validated transition for an exact parent.
+func (q *Pending) SubmitLocal(parent *state.View, raw []byte) Result {
+	return q.submit(parent, raw, true)
+}
+
+func (q *Pending) submit(parent *state.View, raw []byte, local bool) Result {
 	if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize {
 		return failure(block.ErrFormat)
 	}
@@ -175,6 +220,9 @@ func (q *Pending) Submit(parent *state.View, raw []byte) Result {
 	size := uint64(len(raw))
 	full := Result{Status: ResourceLimit, Err: ErrCapacity}
 	if r.Status == PendingValidation {
+		if local {
+			return failure(protocol.ErrBeforeParent)
+		}
 		if q.future[hash] != nil {
 			return Result{Status: Duplicate}
 		}
@@ -209,7 +257,10 @@ func (q *Pending) Submit(parent *state.View, raw []byte) Result {
 		delete(q.reserved, k)
 	}
 	work := new(big.Int).Sub(r.View().Work(), parent.Work())
-	q.ready[k] = &entry{bytes.Clone(raw), hash, k, order, h.ActivationTimestamp, work, false}
+	q.ready[k] = &entry{raw: bytes.Clone(raw), hash: hash, owner: k, order: order, activation: h.ActivationTimestamp, work: work}
+	if local {
+		q.local, q.localParent, q.localResult = q.ready[k], parent, r
+	}
 	q.used += size
 	// Activation is mediated by Take, which rechecks the context.
 	return Result{Status: r.Status}
@@ -281,7 +332,7 @@ func (q *Pending) best(parent state.Hash, now uint64) *entry {
 	return best
 }
 
-// Take returns a freshly validated eligible sibling and its original bytes.
+// Take returns a validated eligible sibling and its original bytes.
 // Other siblings remain available as alternatives for the chain selector.
 func (q *Pending) Take(parent *state.View) (Result, []byte, bool) {
 	if parent == nil {
@@ -289,6 +340,8 @@ func (q *Pending) Take(parent *state.View) (Result, []byte, bool) {
 	}
 	q.mu.Lock()
 	e := q.best(parent.Tip(), q.now())
+	cached := q.local == e && q.localParent == parent
+	r := q.localResult
 	if e != nil && !e.claimed {
 		e.claimed = true
 	} else {
@@ -298,12 +351,20 @@ func (q *Pending) Take(parent *state.View) (Result, []byte, bool) {
 	if e == nil {
 		return Result{}, nil, false
 	}
-	r := q.validator.ValidateBytes(parent, e.raw, q.now())
+	if cached {
+		// best checks activation before and after the claim.
+		r.Status = Valid
+	} else {
+		r = q.validator.ValidateBytes(parent, e.raw, q.now())
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.best(parent.Tip(), q.now()) != e || r.Status != Valid {
 		e.claimed = false
 		return r, nil, false
+	}
+	if cached {
+		return r, bytes.Clone(e.raw), true
 	}
 	return r, e.raw, true
 }
@@ -316,6 +377,9 @@ func (q *Pending) Confirm(id state.Hash) {
 			continue
 		}
 		q.delivered[e.hash] = e.owner.parent
+		if q.local == e {
+			q.local, q.localParent, q.localResult = nil, nil, Result{}
+		}
 		delete(q.ready, e.owner)
 		delete(q.waits, e.hash)
 		q.used -= uint64(len(e.raw))
@@ -330,6 +394,7 @@ func (q *Pending) Retire(parent state.Hash) bool {
 	if q.hasParent(parent) {
 		return false
 	}
+	delete(q.families, parent)
 	for k := range q.spent {
 		if k.parent == parent {
 			delete(q.spent, k)
@@ -402,7 +467,7 @@ func (q *Pending) DeferContext(raw []byte) Result {
 	if len(q.future) >= l.MaxFutureBlocks || uint64(len(raw)) > l.MaxPendingBlocksMemory-q.used {
 		return Result{Status: ResourceLimit, Err: ErrCapacity}
 	}
-	q.future[hash] = &entry{raw: bytes.Clone(raw), owner: owner(&h), hash: hash, activation: h.Timestamp}
+	q.future[hash] = &entry{raw: bytes.Clone(raw), owner: owner(&h), hash: hash, activation: h.Timestamp, expires: q.elapsed() + uint64(contextLifetime)}
 	q.used += uint64(len(raw))
 	return Result{Status: MissingContext, Err: state.ErrContext}
 }

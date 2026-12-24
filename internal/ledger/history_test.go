@@ -67,6 +67,11 @@ func TestPrunedCommonHistory(t *testing.T) {
 	check(t, l.Close())
 	pruneFixture(t, f, gaps)
 	f.now = other.now
+	l = f.open(t, nil)
+	if !errors.Is(l.MaintenanceError(), ErrHistoryPending) || l.View().Tip() != base.Tip() {
+		t.Fatal("missing source not reported")
+	}
+	check(t, l.Close())
 	online := false
 	l = f.open(t, func(id state.Hash) ([]byte, error) {
 		if !online || bodies[id] == nil {

@@ -32,7 +32,7 @@ func must[T any](x T, err error) T {
 	return x
 }
 
-func check(t *testing.T, err error) {
+func check(t testing.TB, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
@@ -50,7 +50,7 @@ type fixture struct {
 	cfg    config.Config
 }
 
-func setup(t *testing.T) *fixture {
+func setup(t testing.TB) *fixture {
 	sk := must(identity.GenerateKey())
 	id := block.ChainID{1}
 	g := must(genesis.CreateGenesisBlock(id, 0, sk))
@@ -279,6 +279,11 @@ func TestDeepForkAndRecovery(t *testing.T) {
 		t.Fatal("tie displaced active branch")
 	}
 	check(t, l.Adopt(frames[5:]))
+	firstSide := must(l.Record(state.Hash(frames[3][:64])))
+	lastSide := must(l.Record(state.Hash(frames[4][:64])))
+	if firstSide.Body.File != lastSide.Body.File || firstSide.Undo[0].File != lastSide.Undo[0].File {
+		t.Fatal("split consecutive side records")
+	}
 	if l.View().Tip() != remote.View().Tip() || l.View().Balance(dest) != amount("0") || len(must(l.Movements(dest))) != 0 {
 		t.Fatal("switch")
 	}
@@ -407,6 +412,17 @@ func TestDeferredChild(t *testing.T) {
 	}
 	if l.View().Height() != 0 {
 		t.Fatal("unverified child")
+	}
+	clock := time.Now()
+	l.elapsed = func() time.Time { return clock }
+	id := state.Hash(one[:64])
+	for i, delay := range []time.Duration{time.Second, time.Second, 2 * time.Second} {
+		if i == 2 {
+			clock = clock.Add(time.Second)
+		}
+		if !errors.Is(l.Process(), state.ErrContext) || l.retries[id].delay != delay {
+			t.Fatal("missing parent retry", delay)
+		}
 	}
 	if r := l.Submit(one); r.Status != validation.Valid {
 		t.Fatal(r)
@@ -540,36 +556,7 @@ func TestBranchProfiles(t *testing.T) {
 	if os.Getenv("GALBEN_LONG_TESTS") == "1" {
 		depth = 1000
 	}
-	history := func(key *identity.PrivateKey) [][]byte {
-		v := must(genesis.InitializeGenesisState(f.net, f.raw))
-		validator := must(validation.New(f.cfg.Validation))
-		pool := mempool.New(validator, v, 32*config.MiB)
-		if pool.Add(f.withdraw(identity.DeriveAddress(key.PublicKey())), 0).Status != validation.Valid {
-			t.Fatal("funding")
-		}
-		var frames [][]byte
-		for i := range depth {
-			now := uint64(i) * 300
-			var stakes []*transaction.StakeDeposit
-			if i >= 10 {
-				stake := must(transaction.NewStakeDeposit(key.PublicKey(), amount("5"), amount("0.00001")))
-				ctx := transaction.Context{ChainID: f.net.ChainID, PreviousBlockHash: v.Tip(), PublicKey: key.PublicKey()}
-				check(t, ctx.Sign(stake, key))
-				stakes = append(stakes, stake)
-			}
-			job := must(mining.Build(v, pool, key.PublicKey(), identity.Address{99}, stakes, now))
-			raw := must(job.Complete(solve(job.Challenge(), true), v, validator, key, now))
-			r := validator.ValidateBytes(v, raw, now+300)
-			if r.Status != validation.Valid {
-				t.Fatal(i, r)
-			}
-			v = r.View()
-			pool.Rebase(v, nil, now+300)
-			frames = append(frames, raw)
-		}
-		return frames
-	}
-	a, b := history(f.key), history(must(identity.GenerateKey()))
+	a, b := f.history(t, depth, f.key), f.history(t, depth, must(identity.GenerateKey()))
 	f.now = uint64(depth) * 300
 	var reference *state.View
 	for _, profile := range []struct {
@@ -677,5 +664,55 @@ func TestBatchFeeReplacement(t *testing.T) {
 	recipients[0], recipients[1] = recipients[1], recipients[0]
 	if !errors.Is(add("0.00003").Err, mempool.ErrConflict) {
 		t.Fatal("recipient order changed")
+	}
+}
+
+func (f *fixture) history(t testing.TB, depth int, key *identity.PrivateKey) [][]byte {
+	v := must(genesis.InitializeGenesisState(f.net, f.raw))
+	validator := must(validation.New(f.cfg.Validation))
+	pool := mempool.New(validator, v, 32*config.MiB)
+	if pool.Add(f.withdraw(identity.DeriveAddress(key.PublicKey())), 0).Status != validation.Valid {
+		t.Fatal("funding")
+	}
+	var frames [][]byte
+	for i := range depth {
+		now := uint64(i) * 300
+		var stakes []*transaction.StakeDeposit
+		if i >= 10 {
+			stake := must(transaction.NewStakeDeposit(key.PublicKey(), amount("5"), amount("0.00001")))
+			ctx := transaction.Context{ChainID: f.net.ChainID, PreviousBlockHash: v.Tip(), PublicKey: key.PublicKey()}
+			check(t, ctx.Sign(stake, key))
+			stakes = append(stakes, stake)
+		}
+		job := must(mining.Build(v, pool, key.PublicKey(), identity.Address{99}, stakes, now))
+		raw := must(job.Complete(solve(job.Challenge(), true), v, validator, key, now))
+		r := validator.ValidateBytes(v, raw, now+300)
+		if r.Status != validation.Valid {
+			t.Fatal(i, r)
+		}
+		v = r.View()
+		pool.Rebase(v, nil, now+300)
+		frames = append(frames, raw)
+	}
+	return frames
+}
+
+func BenchmarkReopen(b *testing.B) {
+	f := setup(b)
+	const depth = 128
+	frames := f.history(b, depth, f.key)
+	f.now = depth * 300
+	open := func() *Ledger { return must(Open(f.cfg, f.net, f.raw, nil, func() uint64 { return f.now })) }
+	l := open()
+	check(b, l.Adopt(frames))
+	tip := l.View().Tip()
+	check(b, l.Close())
+	b.ReportAllocs()
+	for b.Loop() {
+		l = open()
+		if l.View().Tip() != tip {
+			b.Fatal("tip changed")
+		}
+		check(b, l.Close())
 	}
 }

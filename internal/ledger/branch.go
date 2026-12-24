@@ -16,6 +16,9 @@ import (
 // ErrDeferred is a temporary protocol clock condition, not missing history.
 var ErrDeferred = errors.New("block not yet eligible for activation")
 
+// ErrHistoryPending means that a pruned body needs an external source.
+var ErrHistoryPending = errors.New("historical body awaiting a source")
+
 // SetFetcher transfers ownership of a transport permit with each frame.
 func (l *Ledger) SetFetcher(fetch func(state.Hash) ([]byte, func(), error)) {
 	l.mu.Lock()
@@ -40,7 +43,7 @@ func (l *Ledger) body(id state.Hash) ([]byte, func(), error) {
 			raw, err = l.fetch(id)
 		}
 		if err != nil {
-			return nil, nil, fmt.Errorf("%w: %x: %w", state.ErrContext, id, err)
+			return nil, nil, fmt.Errorf("%w: %w: %x: %w", state.ErrContext, ErrHistoryPending, id, err)
 		}
 	}
 	if err != nil {
@@ -75,6 +78,7 @@ func (l *Ledger) replay(parent *state.View, id state.Hash, save bool) (*state.Vi
 		if err = l.db.Stage(&b, parent, r.View(), false); err != nil {
 			return nil, err
 		}
+		l.wakeParent(id)
 	}
 	return r.View(), nil
 }
@@ -183,32 +187,40 @@ func rank(v *state.View, active bool) chain.Rank {
 }
 
 func (l *Ledger) publish(base, v *state.View, fork uint64) error {
+	retry, err := l.commit(base, v, fork)
+	if retry {
+		l.retryDetached(false)
+	}
+	return err
+}
+
+func (l *Ledger) commit(base, v *state.View, fork uint64) (bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
-		return disk.ErrClosed
+		return false, disk.ErrClosed
 	}
 	if base != l.active {
-		return state.ErrParent
+		return false, state.ErrParent
 	}
 	h, ok := v.Header(v.Height())
 	if !ok {
-		return state.ErrContext
+		return false, state.ErrContext
 	}
 	if h.ActivationTimestamp > l.now() {
-		return ErrDeferred
+		return false, ErrDeferred
 	}
 	genesis, ok := v.Header(0)
 	root, err := genesis.Hash()
 	if !ok || err != nil || root != l.initial.Tip() || root != v.Config().GenesisBlockHash {
-		return state.ErrParent
+		return false, state.ErrParent
 	}
 	old := l.active
 	if !chain.Better(rank(v, false), rank(old, true)) {
-		return l.db.Resolve(v.Tip())
+		return false, l.db.Resolve(v.Tip())
 	}
 	if err := l.db.Activate(old.Tip(), v); err != nil {
-		return err
+		return false, err
 	}
 	l.active = v
 	l.dirty = true
@@ -232,14 +244,7 @@ func (l *Ledger) publish(base, v *state.View, fork uint64) error {
 			l.detached = append(l.detached, detachedBlock{id, h})
 		}
 	}
-	// Reconsider locally available transactions immediately. Network retries
-	// belong to Process, outside the publication critical section.
-	if len(l.detached) > 0 {
-		l.mu.Unlock()
-		l.retryDetached(false)
-		l.mu.Lock()
-	}
-	return nil
+	return len(l.detached) > 0, nil
 }
 
 // ReinsertionStats counts individual attempts, including retries.
@@ -432,6 +437,7 @@ func (c *Branch) Adopt(frames [][]byte) error {
 		}
 		l.mu.Lock()
 		l.dirty = true
+		delete(l.retries, b.Hash)
 		l.mu.Unlock()
 		v = r.View()
 	}

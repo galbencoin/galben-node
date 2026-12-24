@@ -21,7 +21,7 @@ func ID(m *pb.Message) string {
 type Topics struct{ Tx, Block *pubsub.Topic }
 type Validate func(context.Context, peer.ID, byte, []byte) bool
 
-func Open(ctx context.Context, h host.Host, chain [32]byte, allowed func(peer.ID) bool, validate Validate) (Topics, error) {
+func Open(ctx context.Context, h host.Host, chain [32]byte, allowed func(peer.ID) bool, validate Validate, report func(byte, error)) (Topics, error) {
 	var topics Topics
 	ps, e := pubsub.NewGossipSub(ctx, h, pubsub.WithMessageSignaturePolicy(pubsub.StrictNoSign), pubsub.WithMessageIdFn(ID), pubsub.WithMaxMessageSize(p2p.MaxGossipPayloadSize+65536), pubsub.WithSeenMessagesTTL(10*time.Minute), pubsub.WithPeerFilter(func(id peer.ID, _ string) bool { return allowed(id) }))
 	if e != nil {
@@ -57,6 +57,9 @@ func Open(ctx context.Context, h host.Host, chain [32]byte, allowed func(peer.ID
 			defer sub.Cancel()
 			for {
 				if _, e := sub.Next(ctx); e != nil {
+					if ctx.Err() == nil && report != nil {
+						report(k, fmt.Errorf("subscription %s: %w", topic, e))
+					}
 					return
 				}
 			}

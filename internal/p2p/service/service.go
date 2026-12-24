@@ -79,6 +79,7 @@ type Service struct {
 	wake                                             chan struct{}
 	downloads, requests, pages, control, bulk, small chan struct{}
 	processing, saving                               atomic.Bool
+	subscriptionErr                                  [2]error
 	processErr, saveErr                              error
 	syncing, dialing, again                          atomic.Bool
 	lastPool                                         time.Time
@@ -148,6 +149,16 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 		s.mu.Unlock()
 		defer s.wg.Done()
 		return s.validate(c, id, k, b)
+	}, func(k byte, err error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		i := 0
+		if k == p2p.MessageCompactBlock {
+			i = 1
+		}
+		if !s.closed {
+			s.subscriptionErr[i] = err
+		}
 	})
 	if e != nil {
 		return nil, e
@@ -420,7 +431,8 @@ func (s *Service) loop() {
 
 func (s *Service) MaintenanceError() error {
 	s.mu.Lock()
+	subs := s.subscriptionErr
 	pending, save, syncErr := s.processErr, s.saveErr, s.progress.Err
 	s.mu.Unlock()
-	return errors.Join(pending, save, syncErr, s.Ledger.MaintenanceError())
+	return errors.Join(subs[0], subs[1], pending, save, syncErr, s.Ledger.MaintenanceError())
 }

@@ -63,3 +63,33 @@ func BenchmarkShortMatch(b *testing.B) {
 		p.Match([8]byte{2})
 	}
 }
+
+func TestEvictionRollback(t *testing.T) {
+	p := New(nil, nil, 2000)
+	makeEntry := func(id byte, fee uint64, size int) *entry {
+		return &entry{id: state.ID{id}, slot: slot{timestamp: uint64(id)}, raw: make([]byte, size-384), fee: fee, order: uint64(id), pending: true}
+	}
+	for i := byte(1); i <= 4; i++ {
+		if !p.insert(makeEntry(i, uint64(i), 500), nil) {
+			t.Fatal(i)
+		}
+	}
+	old := p.entries[state.ID{2}]
+	if p.insert(makeEntry(5, 3, 1500), old) {
+		t.Fatal("evicted a higher priority entry")
+	}
+	for _, kind := range []int{allEntries, pendingEntries} {
+		h := &p.eviction[kind]
+		if h.Len() != 4 || h.items[0].fee != 1 {
+			t.Fatal("rollback lost entries")
+		}
+		for i, e := range h.items {
+			if e.positions[kind] != i || p.entries[e.id] != e {
+				t.Fatal("stale position")
+			}
+		}
+	}
+	if !p.insert(makeEntry(6, 5, 1500), old) || len(p.entries) != 2 || p.entries[state.ID{4}] == nil || p.used != 2000 || p.pending != 2000 {
+		t.Fatal("multi-entry replacement")
+	}
+}

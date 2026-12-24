@@ -264,3 +264,58 @@ func TestPrioritySurvivesActivationDelay(t *testing.T) {
 		t.Fatal("priority lost")
 	}
 }
+
+func TestIdleFamilyAndOrphanExpiry(t *testing.T) {
+	f := setup()
+	b := f.candidate(f.initial)
+	q := f.v.NewPending(func() uint64 { return 300 })
+	var elapsed uint64
+	q.elapsed = func() uint64 { return elapsed }
+	if !q.Reserve(b.Header, b.Hash) {
+		t.Fatal("reservation")
+	}
+	q.Cancel(b.Header, b.Hash)
+	if q.DeferContext(must(b.MarshalBinary())).Status != MissingContext {
+		t.Fatal("defer")
+	}
+	elapsed = uint64(familyIdle)
+	q.Sweep()
+	if q.Reserve(b.Header, b.Hash) {
+		t.Fatal("renewed busy family")
+	}
+	elapsed = uint64(contextLifetime)
+	q.Sweep()
+	if _, future, used := q.Stats(); future != 0 || used != 0 || !q.Reserve(b.Header, b.Hash) {
+		t.Fatal("orphan budget or priority retained")
+	}
+}
+
+func TestLocalTransitionRetry(t *testing.T) {
+	f := setup()
+	b := f.candidate(f.initial)
+	now := uint64(299)
+	q := f.v.NewPending(func() uint64 { return now })
+	raw := must(b.MarshalBinary())
+	if q.SubmitLocal(f.initial, raw).Status != PendingActivation {
+		t.Fatal("submission")
+	}
+	raw[0] ^= 1
+	if _, _, ok := q.Take(f.initial); ok {
+		t.Fatal("early")
+	}
+	now++
+	first, frame, ok := q.Take(f.initial)
+	if !ok || first.View() != q.localResult.View() {
+		t.Fatal("transition not reused")
+	}
+	frame[0] ^= 1
+	q.Release(b.Hash)
+	again, frame, ok := q.Take(f.initial)
+	if !ok || again.View() != first.View() || frame[0] != b.Hash[0] {
+		t.Fatal("retry changed")
+	}
+	q.Confirm(b.Hash)
+	if q.localParent != nil || q.localResult.View() != nil {
+		t.Fatal("retained transition")
+	}
+}

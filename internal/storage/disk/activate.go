@@ -30,7 +30,7 @@ func storeRecord(b *pebble.Batch, g byte, r state.Record) error {
 	return b.Set(k, r.Value[:], nil)
 }
 
-// A normal extension takes one synchronous batch. A reorganization builds a
+// Extensions and small forks use one synchronous batch. Larger forks build a
 // separate generation in bounded batches. "current" is the commit record:
 // recovery discards the other generation on either side of the atomic switch.
 func (s *Store) Activate(previous Hash, v *state.View) error {
@@ -54,6 +54,13 @@ func (s *Store) Activate(previous Hash, v *state.View) error {
 	}
 	g := s.generation
 	var alternatives map[Hash]liveRecord
+	var delta *forkDelta
+	if s.initialized && tip.Header.PreviousBlockHash != previous {
+		delta, err = s.planFork(v.Tip())
+		if err != nil {
+			return err
+		}
+	}
 	batch := s.db.NewBatch()
 	defer func() { batch.Close() }()
 	if s.initialized && tip.Header.PreviousBlockHash == previous {
@@ -65,6 +72,24 @@ func (s *Store) Activate(previous Hash, v *state.View) error {
 		id := v.Tip()
 		if err = batch.Set(at('H'+g, v.Height()), id[:], nil); err != nil {
 			return err
+		}
+	} else if delta != nil {
+		for k := range delta.keys {
+			if err = storeRecord(batch, g, v.Record(k)); err != nil {
+				return err
+			}
+		}
+		for _, id := range delta.detached {
+			if h := s.live[id].height; h > v.Height() {
+				if err = batch.Delete(at('H'+g, h), nil); err != nil {
+					return err
+				}
+			}
+		}
+		for _, id := range delta.attached {
+			if err = batch.Set(at('H'+g, s.live[id].height), id[:], nil); err != nil {
+				return err
+			}
 		}
 	} else {
 		g = 1 - g
@@ -133,6 +158,13 @@ func (s *Store) Activate(previous Hash, v *state.View) error {
 	}
 	if alternatives != nil {
 		s.alternatives = alternatives
+	} else if delta != nil {
+		for _, id := range delta.detached {
+			s.alternatives[id] = s.live[id]
+		}
+		for _, id := range delta.attached {
+			delete(s.alternatives, id)
+		}
 	} else {
 		delete(s.alternatives, v.Tip())
 	}
@@ -140,7 +172,7 @@ func (s *Store) Activate(previous Hash, v *state.View) error {
 	s.initialized = true
 	s.generation = g
 	delete(s.intents, s.tip)
-	if alternatives != nil {
+	if alternatives != nil || delta != nil && delta.fork < s.earliest {
 		s.updateEarliest()
 	}
 	return nil
@@ -171,12 +203,82 @@ func (s *Store) Restore() (*state.View, error) {
 }
 
 func (s *Store) restore(meta []byte, scan func(func(state.Record) error) error) (*state.View, error) {
-	return state.Restore(s.net, meta, func(h uint64) (block.Header, error) {
-		id, e := s.active(h)
-		if e != nil {
-			return block.Header{}, e
+	prefix := 'H' + s.generation
+	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: []byte{prefix}, UpperBound: []byte{prefix + 1}})
+	if err != nil {
+		return nil, err
+	}
+	v, err := state.Restore(s.net, meta, func(h uint64) (block.Header, error) {
+		var valid bool
+		if h == 0 {
+			valid = it.First()
+		} else {
+			valid = it.Next()
 		}
-		r, e := s.record(id)
+		if !valid || !bytes.Equal(it.Key(), at(prefix, h)) || len(it.Value()) != len(Hash{}) {
+			return block.Header{}, errors.Join(blockfile.ErrCorrupt, it.Error())
+		}
+		r, e := s.record(Hash(it.Value()))
 		return r.Header, e
 	}, scan)
+	return v, errors.Join(err, it.Close())
+}
+
+type forkDelta struct {
+	detached, attached []Hash
+	fork               uint64
+	keys               map[string]struct{}
+}
+
+// planFork reads both paths before touching the batch. Missing history or
+// excessive work selects the generation switch. Damaged data stops the commit.
+func (s *Store) planFork(target Hash) (*forkDelta, error) {
+	const maxSteps = 32
+	remaining := uint64(8 << 20)
+	d := &forkDelta{keys: make(map[string]struct{})}
+	a, b := s.tip, target
+	for a != b {
+		left, lok := s.live[a]
+		right, rok := s.live[b]
+		if !lok || !rok || len(d.detached)+len(d.attached) >= maxSteps {
+			return nil, nil
+		}
+		if left.height >= right.height {
+			d.detached = append(d.detached, a)
+			a = left.parent
+		} else {
+			d.attached = append(d.attached, b)
+			b = right.parent
+		}
+	}
+	common, ok := s.live[a]
+	if !ok {
+		return nil, nil
+	}
+	d.fork = common.height
+	for _, path := range [][]Hash{d.detached, d.attached} {
+		for i, id := range path {
+			r := s.live[id]
+			if r.height != d.fork+uint64(len(path)-i) {
+				return nil, blockfile.ErrCorrupt
+			}
+			if len(r.undo) == 0 {
+				return nil, nil
+			}
+			for _, ref := range r.undo {
+				if ref.Length > remaining {
+					return nil, nil
+				}
+				remaining -= ref.Length
+			}
+			data, err := s.readUndo(r.undo)
+			if err != nil {
+				return nil, err
+			}
+			if err = state.DecodeUndo(data, func(r state.Record) error { d.keys[r.Key] = struct{}{}; return nil }); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return d, nil
 }

@@ -3,6 +3,7 @@ package ledger
 import (
 	"errors"
 	"sort"
+	"time"
 
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/state"
@@ -37,7 +38,7 @@ func (l *Ledger) submit(raw []byte, expected *state.View) validation.Result {
 			l.mu.RUnlock()
 			return validation.Result{Err: state.ErrParent}
 		}
-		parent, r = expected, l.queue.Submit(expected, raw)
+		parent, r = expected, l.queue.SubmitLocal(expected, raw)
 		l.mu.RUnlock()
 		if r.Status != validation.Valid && r.Status != validation.PendingActivation && r.Status != validation.PendingValidation {
 			return r
@@ -114,6 +115,19 @@ func (l *Ledger) enqueue(raw []byte) (*state.View, validation.Result) {
 	return nil, r
 }
 
+type retryState struct {
+	next  time.Time
+	delay time.Duration
+	err   error
+}
+
+// Wake a waiting family as soon as its parent is durably available.
+func (l *Ledger) wakeParent(id state.Hash) {
+	l.mu.Lock()
+	delete(l.retries, id)
+	l.mu.Unlock()
+}
+
 func (l *Ledger) Process() error {
 	l.busy.Add(1)
 	defer l.busy.Add(-1)
@@ -122,12 +136,34 @@ func (l *Ledger) Process() error {
 		l.mu.RUnlock()
 		return disk.ErrClosed
 	}
+	l.queue.Sweep()
 	ids := l.order()
 	l.mu.RUnlock()
 	err := l.recoverPending()
 	l.report("recovery", err)
 	for _, id := range ids {
+		l.mu.Lock()
+		if l.queue.Retire(id) {
+			delete(l.pending, id)
+			delete(l.retries, id)
+			l.mu.Unlock()
+			continue
+		}
+		retry := l.retries[id]
+		l.mu.Unlock()
+		if l.elapsed().Before(retry.next) {
+			err = errors.Join(err, retry.err)
+			continue
+		}
 		if e := l.process(id); e != nil {
+			if errors.Is(e, state.ErrContext) && !errors.Is(e, ErrDeferred) {
+				l.mu.Lock()
+				if l.pending[id] != 0 && l.active.Tip() != id {
+					delay := min(time.Minute, max(time.Second, 2*retry.delay))
+					l.retries[id] = retryState{l.elapsed().Add(delay), delay, e}
+				}
+				l.mu.Unlock()
+			}
 			err = errors.Join(err, e)
 		}
 	}
@@ -163,6 +199,7 @@ func (l *Ledger) process(id state.Hash) error {
 		}
 		l.mu.Lock()
 		l.dirty = true
+		delete(l.retries, b.Hash)
 		l.mu.Unlock()
 		if err = l.publish(base, r.View(), fork); err != nil {
 			l.queue.Release(b.Hash)
@@ -175,6 +212,7 @@ func (l *Ledger) process(id state.Hash) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	delete(l.retries, id)
 	if l.queue.Retire(id) {
 		delete(l.pending, id)
 	}

@@ -38,6 +38,8 @@ type Ledger struct {
 	now                func() uint64
 	pending            map[state.Hash]uint64
 	sequence           uint64
+	retries            map[state.Hash]retryState
+	elapsed            func() time.Time
 	busy               atomic.Int32
 	replays, rollbacks atomic.Uint64
 	stop, done         chan struct{}
@@ -97,9 +99,11 @@ func Open(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, 
 		clock = func() uint64 { return uint64(time.Now().Unix()) }
 	}
 	l := &Ledger{cfg: c, db: db, initial: initial, active: active, validator: validator, queue: validator.NewPending(clock), pool: mempool.New(validator, active, c.MempoolMiB*config.MiB), now: clock, pending: map[state.Hash]uint64{}, stop: make(chan struct{}), done: make(chan struct{}), dirty: true}
+	l.retries = make(map[state.Hash]retryState)
+	l.elapsed = time.Now
 	l.issues = make(map[string]error)
-	l.report("recovery", l.recoverPending())
 	l.fetch = fetch
+	l.report("recovery", l.recoverPending())
 	success = true
 	go l.background()
 	return l, nil
@@ -265,7 +269,7 @@ func (l *Ledger) Complete(job *mining.Job, nonce mining.Nonce, signer block.Sign
 	if closed {
 		return nil, validation.Result{Err: disk.ErrClosed}
 	}
-	raw, err := job.Complete(nonce, parent, l.validator, signer, l.now())
+	raw, err := job.Seal(nonce, parent, signer, l.now())
 	if err != nil {
 		return nil, validation.Result{Err: err}
 	}

@@ -264,6 +264,7 @@ func (s *Store) compact(busy func() bool) error {
 		if seg.undo {
 			f = s.undo
 		}
+		s.segmentKnown = false
 		f.Rotate()
 		for _, id := range groups[seg] {
 			if busy != nil && busy() {

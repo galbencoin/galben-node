@@ -25,6 +25,7 @@ type slot struct {
 }
 
 type entry struct {
+	positions [indexCount]int
 	slot
 	id         state.ID
 	raw        []byte
@@ -42,6 +43,7 @@ func (e *entry) higher(other *entry) bool {
 }
 
 type Pool struct {
+	eviction                                           [indexCount]evictionIndex
 	mu                                                 sync.RWMutex
 	validator                                          *validation.Validator
 	parent                                             *state.View
@@ -145,6 +147,7 @@ func (p *Pool) insert(e, old *entry) bool {
 	}
 	var victims []*entry
 	remove := func(x *entry) {
+		p.track(x, false)
 		victims = append(victims, x)
 		used -= x.size()
 		if x.pending {
@@ -159,43 +162,26 @@ func (p *Pool) insert(e, old *entry) bool {
 	}
 	capPending := p.limit / 100 * config.PendingFundingPercent
 	capWD := p.limit / 10
-	if pending > capPending || wd > capWD || used > p.limit {
-		list := append([]*entry(nil), p.sorted()...)
-		for pass := 0; pass < 2; pass++ {
-			for i := len(list) - 1; i >= 0; i-- {
-				x := list[i]
-				if x == nil || x == old || !e.higher(x) {
-					continue
-				}
-				if pass == 0 && (pending > capPending && x.pending || wd > capWD && x.withdrawal) || pass == 1 && used > p.limit {
-					remove(x)
-					list[i] = nil
-				}
-			}
+	for pending > capPending || wd > capWD || used > p.limit {
+		kind := allEntries
+		if pending > capPending {
+			kind = pendingEntries
+		} else if wd > capWD {
+			kind = withdrawalEntries
 		}
-		if pending > capPending || wd > capWD || used > p.limit {
+		a := p.eviction[kind].items
+		if len(a) == 0 || !e.higher(a[0]) {
+			for _, x := range victims {
+				p.track(x, true)
+			}
 			return false
 		}
+		remove(a[0])
 	}
 	for _, x := range victims {
-		bucket := p.short[x.shortID]
-		for i, item := range bucket {
-			if item == x {
-				last := len(bucket) - 1
-				bucket[i] = bucket[last]
-				bucket[last] = nil
-				bucket = bucket[:last]
-				break
-			}
-		}
-		if len(bucket) == 0 {
-			delete(p.short, x.shortID)
-		} else {
-			p.short[x.shortID] = bucket
-		}
-		delete(p.entries, x.id)
-		delete(p.slots, x.slot)
+		p.unlink(x)
 	}
+	p.track(e, true)
 	p.used, p.pending, p.withdrawals = used, pending, wd
 	p.priority = nil
 	p.short[e.shortID] = append(p.short[e.shortID], e)
@@ -205,21 +191,76 @@ func (p *Pool) insert(e, old *entry) bool {
 	return true
 }
 
+func (p *Pool) unlink(x *entry) {
+	p.priority = nil
+	p.pageIDs = nil
+	bucket := p.short[x.shortID]
+	for i, item := range bucket {
+		if item == x {
+			last := len(bucket) - 1
+			bucket[i] = bucket[last]
+			bucket[last] = nil
+			bucket = bucket[:last]
+			break
+		}
+	}
+	if len(bucket) == 0 {
+		delete(p.short, x.shortID)
+	} else {
+		p.short[x.shortID] = bucket
+	}
+	delete(p.entries, x.id)
+	delete(p.slots, x.slot)
+}
+
+func (p *Pool) drop(e *entry) {
+	p.track(e, false)
+	p.unlink(e)
+	p.used -= e.size()
+	if e.pending {
+		p.pending -= e.size()
+	}
+	if e.withdrawal {
+		p.withdrawals -= e.size()
+	}
+}
+
 func (p *Pool) Rebase(parent *state.View, detached []transaction.Transaction, now uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	list := p.sorted()
 	sameChain := p.parent.Config().ChainID == parent.Config().ChainID
-	clear(p.short)
-	p.priority = nil
-	clear(p.entries)
-	clear(p.slots)
-	p.used, p.pending, p.withdrawals = 0, 0, 0
 	p.parent = parent
+	if p.indexRevision == p.revision {
+		p.indexRevision++
+	}
 	p.revision++
-	for _, e := range list {
-		if sameChain && e.eligible(parent, now) {
-			p.insert(e, nil)
+	for _, e := range p.entries {
+		wasPending := e.pending
+		if !sameChain || !e.eligible(parent, now) {
+			p.drop(e)
+			continue
+		}
+		if wasPending != e.pending {
+			p.updateIndex(e, pendingEntries, e.pending)
+			if e.pending {
+				p.pending += e.size()
+			} else {
+				p.pending -= e.size()
+			}
+		}
+	}
+	// Preserve greedy admission order even when the remaining quota
+	// can fit a smaller, lower-priority transaction.
+	if left := p.limit / 100 * config.PendingFundingPercent; p.pending > left {
+		for _, e := range p.sorted() {
+			if !e.pending {
+				continue
+			}
+			if e.size() > left {
+				p.drop(e)
+			} else {
+				left -= e.size()
+			}
 		}
 	}
 	for _, tx := range detached {
@@ -266,4 +307,35 @@ func (e *entry) eligible(parent *state.View, now uint64) bool {
 	funds.Add(funds, a.LockedBalance.Units()).Add(funds, a.ImmatureBalance.Units())
 	e.pending = funds.Cmp(e.cost) < 0
 	return true
+}
+
+// Candidates reads immutable transaction bytes in priority order.
+// A single consumer advances the two independent cursors.
+type Candidates struct {
+	entries                []*entry
+	transfers, withdrawals int
+}
+
+func (p *Pool) Candidates(parent state.Hash) (*Candidates, uint64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if parent != p.parent.Tip() {
+		return nil, 0, state.ErrParent
+	}
+	return &Candidates{entries: p.sorted()}, p.revision, nil
+}
+
+func (c *Candidates) Next(withdrawal bool) (transaction.Transaction, error) {
+	i := &c.transfers
+	if withdrawal {
+		i = &c.withdrawals
+	}
+	for *i < len(c.entries) {
+		e := c.entries[*i]
+		(*i)++
+		if e.withdrawal == withdrawal {
+			return transaction.Unmarshal(e.raw)
+		}
+	}
+	return nil, nil
 }
