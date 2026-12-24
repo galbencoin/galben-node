@@ -66,7 +66,7 @@ const (
 	MessageIDSize          = 48
 	ShortTransactionIDSize = 8
 	AccumulatedWorkSize    = 80
-	StatusPayloadSize      = protocol.ChainIDSize + 2 * block.HashSize + block.HeightSize + AccumulatedWorkSize
+	StatusPayloadSize      = protocol.ChainIDSize + 2*block.HashSize + 2*block.HeightSize + AccumulatedWorkSize
 	CompactBlockPrefixSize = 1 + block.FixedSize
 	TransactionIndexSize   = 4
 	BlockTxsPrefixSize     = block.HashSize + block.TransactionCountSize
@@ -74,7 +74,7 @@ const (
 	// Payload limits in bytes excluding the direct stream header.
 	MaxBlockTxsPayloadSize = 4 * 1_024 * 1_024
 	MaxGossipPayloadSize   = 512 * 1_024
-	MaxPayloadSize         = block.MaxBlockSize + BlockTxsPrefixSize + TransactionIndexSize * block.MaxTransactionsPerBlock
-	MaxHeadersPayloadSize  = 2 + block.HeaderSize * MaxHeadersPerMessage
-	MaxMempoolPayloadSize  = 2 + transaction.HashSize * MaxMempoolIDsPerMessage
+	MaxPayloadSize         = block.MaxBlockSize + BlockTxsPrefixSize + TransactionIndexSize*block.MaxTransactionsPerBlock
+	MaxHeadersPayloadSize  = 2 + block.HeaderSize*MaxHeadersPerMessage
+	MaxMempoolPayloadSize  = 2 + transaction.HashSize*MaxMempoolIDsPerMessage
 )

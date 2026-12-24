@@ -41,6 +41,9 @@ type Pool struct {
 	parent                                             *state.View
 	limit, used, pending, withdrawals, order, revision uint64
 	entries                                            map[state.ID]*entry
+	pageIDs                                            []state.ID
+	short                                              map[[8]byte]*entry
+	indexRevision                                      uint64
 	slots                                              map[slot]*entry
 }
 

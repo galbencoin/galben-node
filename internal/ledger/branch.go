@@ -93,6 +93,9 @@ func (l *Ledger) ancestor(height uint64) (*state.View, error) {
 // resolve rebuilds the exact branch from its common ancestor without
 // publishing any provisional changes. A retention limit is never a fork rule.
 func (l *Ledger) resolve(id state.Hash, save bool) (*state.View, uint64, error) {
+	if root, err := l.db.ActiveHash(0); err != nil || root != l.initial.Tip() || root != l.active.Config().GenesisBlockHash {
+		return nil, 0, state.ErrParent
+	}
 	if id == l.active.Tip() {
 		return l.active, l.active.Height(), nil
 	}
@@ -139,6 +142,11 @@ func rank(v *state.View, active bool) chain.Rank {
 }
 
 func (l *Ledger) publish(v *state.View, fork uint64) error {
+	genesis, ok := v.Header(0)
+	root, err := genesis.Hash()
+	if !ok || err != nil || root != l.initial.Tip() || root != v.Config().GenesisBlockHash {
+		return state.ErrParent
+	}
 	old := l.active
 	if !chain.Better(rank(v, false), rank(old, true)) {
 		return nil

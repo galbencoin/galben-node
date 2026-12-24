@@ -74,8 +74,25 @@ func owner(h *block.Header) producer {
 // Reserve is called after the compact announcement passes preliminary checks.
 // Closed reservations remain as tombstones until the parent is retired.
 func (q *Pending) Reserve(h block.Header, hash state.Hash) bool {
+	return q.ReserveArrival(h, hash, q.Arrival())
+}
+
+// Arrival is captured before preliminary checks. Sequence is shared with Submit.
+type Arrival struct{ order, received uint64 }
+
+func (q *Pending) Arrival() Arrival {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.seq++
+	return Arrival{q.seq, q.now()}
+}
+
+func (q *Pending) ReserveArrival(h block.Header, hash state.Hash, a Arrival) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if a.order == 0 || a.order > q.seq {
+		return false
+	}
 	k := owner(&h)
 	if _, used := q.reserved[k]; used || q.ready[k] != nil || len(q.reserved) >= q.validator.limits.MaxPendingBlocks {
 		return false
@@ -84,8 +101,7 @@ func (q *Pending) Reserve(h block.Header, hash state.Hash) bool {
 	if err != nil || h.Height == 0 {
 		return false
 	}
-	q.seq++
-	q.reserved[k] = reservation{hash, work, q.seq, q.now(), h.ActivationTimestamp, true}
+	q.reserved[k] = reservation{hash, work, a.order, a.received, h.ActivationTimestamp, true}
 	return true
 }
 
@@ -333,4 +349,27 @@ func (q *Pending) DeferContext(raw []byte) Result {
 	q.future[hash] = &entry{raw: bytes.Clone(raw), owner: owner(&h), hash: hash, activation: h.Timestamp}
 	q.used += uint64(len(raw))
 	return Result{Status: MissingContext, Err: state.ErrContext}
+}
+
+// ReadyFrame only serves candidates that passed complete prevalidation.
+func (q *Pending) ReadyFrame(id state.Hash) []byte {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, e := range q.ready {
+		if e.hash == id {
+			return bytes.Clone(e.raw)
+		}
+	}
+	return nil
+}
+
+func (q *Pending) ReadySize(id state.Hash) int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, e := range q.ready {
+		if e.hash == id {
+			return len(e.raw)
+		}
+	}
+	return 0
 }

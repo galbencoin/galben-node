@@ -27,6 +27,7 @@ const (
 )
 
 type Config struct {
+	P2P                                              P2P
 	DataDir                                          string
 	PruneGiB, MempoolMiB, DBCacheMiB, MinFreeDiskGiB uint64
 	TxIndex, AddressIndex                            bool
@@ -126,6 +127,11 @@ func Load(overrides map[string]string) (Config, error) {
 		return c, fmt.Errorf("pending memory overflow")
 	}
 	c.Validation.MaxPendingBlocksMemory = m * MiB
+	p, parseErr := loadP2P(get, count)
+	if parseErr != nil {
+		return c, parseErr
+	}
+	c.P2P = p
 	if n := count("SIGNATURE_WORKERS", 0); n != 0 {
 		c.Validation.MaxSignatureWorkers = n
 	}
@@ -136,6 +142,11 @@ func Load(overrides map[string]string) (Config, error) {
 }
 
 func (c Config) Validate() error {
+	if c.P2P != (P2P{}) {
+		if err := c.P2P.Validate(); err != nil {
+			return err
+		}
+	}
 	if c.PruneGiB != 0 && c.PruneGiB < MinimumPruneGiB {
 		return fmt.Errorf("GALBEN_PRUNE_GIB must be 0 or at least %d", MinimumPruneGiB)
 	}

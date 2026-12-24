@@ -122,3 +122,19 @@ func TestCircularPaymentsAndBatch(t *testing.T) {
 		}
 	}
 }
+
+func TestArrivalBeforePrecheck(t *testing.T) {
+	f := setup()
+	b := f.candidate(f.initial)
+	now := uint64(270)
+	q := f.v.NewPending(func() uint64 { return now })
+	a := q.Arrival()
+	now = 275
+	if !q.ReserveArrival(b.Header, b.Hash, a) {
+		t.Fatal("missing reservation")
+	}
+	r := q.reserved[owner(&b.Header)]
+	if !r.live(299) || r.live(300) {
+		t.Fatal("precheck extended reservation")
+	}
+}

@@ -228,3 +228,20 @@ func (s *Store) compact(busy func() bool) error {
 	}
 	return nil
 }
+
+// Earliest returns the beginning of the continuous, locally available suffix.
+func (s *Store) Earliest() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	id := s.tip
+	for {
+		r, ok := s.live[id]
+		if !ok || r.height == 0 {
+			return 0
+		}
+		if _, ok = s.live[r.parent]; !ok {
+			return r.height
+		}
+		id = r.parent
+	}
+}
