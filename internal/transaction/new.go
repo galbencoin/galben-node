@@ -17,23 +17,14 @@ func checked[T Transaction](tx T) (T, error) {
 	return tx, nil
 }
 
-func NewTransfer(ts uint64, key identity.PublicKey, r Recipient, fee monetary.Amount) (*Transfer, error) {
-	return checked(&Transfer{Version: Version, Type: TypeTransfer, Timestamp: ts, SenderPublicKey: key, RecipientAddress: r.RecipientAddress, Amount: r.Amount, Fee: fee})
+func NewTransfer(ts, until uint64, key identity.PublicKey, r Recipient, fee monetary.Amount) (*Transfer, error) {
+	return checked(&Transfer{Version: Version, Type: TypeTransfer, Timestamp: ts, ValidUntilHeight: until, SenderPublicKey: key, RecipientAddress: r.RecipientAddress, Amount: r.Amount, Fee: fee})
 }
-func NewAddressTransfer(ts uint64, sender identity.Address, r Recipient, fee monetary.Amount) (*AddressTransfer, error) {
-	return checked(&AddressTransfer{Version: Version, Type: TypeAddressTransfer, Timestamp: ts, SenderAddress: sender, RecipientAddress: r.RecipientAddress, Amount: r.Amount, Fee: fee})
-}
-func NewBatchTransfer(ts uint64, key identity.PublicKey, rs []Recipient, fee monetary.Amount) (*BatchTransfer, error) {
+func NewBatchTransfer(ts, until uint64, key identity.PublicKey, rs []Recipient, fee monetary.Amount) (*BatchTransfer, error) {
 	if _, err := batchSize(BatchTransferBaseSize, len(rs)); err != nil {
 		return nil, err
 	}
-	return checked(&BatchTransfer{Version: Version, Type: TypeBatchTransfer, Timestamp: ts, SenderPublicKey: key, Recipients: slices.Clone(rs), RecipientCount: uint16(len(rs)), Fee: fee})
-}
-func NewBatchAddressTransfer(ts uint64, sender identity.Address, rs []Recipient, fee monetary.Amount) (*BatchAddressTransfer, error) {
-	if _, err := batchSize(BatchAddressTransferBaseSize, len(rs)); err != nil {
-		return nil, err
-	}
-	return checked(&BatchAddressTransfer{Version: Version, Type: TypeBatchAddressTransfer, Timestamp: ts, SenderAddress: sender, Recipients: slices.Clone(rs), RecipientCount: uint16(len(rs)), Fee: fee})
+	return checked(&BatchTransfer{Version: Version, Type: TypeBatchTransfer, Timestamp: ts, ValidUntilHeight: until, SenderPublicKey: key, Recipients: slices.Clone(rs), RecipientCount: uint16(len(rs)), Fee: fee})
 }
 func NewStakeDeposit(key identity.PublicKey, amount, fee monetary.Amount) (*StakeDeposit, error) {
 	return checked(&StakeDeposit{Version: Version, Type: TypeStakeDeposit, SenderPublicKey: key, Amount: amount, Fee: fee})
@@ -49,8 +40,8 @@ func NewGenesisIssuance() (*GenesisIssuance, error) {
 	}
 	return tx, nil
 }
-func NewGenesisWithdrawal(ts uint64, source [HashSize]byte, r Recipient) (*GenesisWithdrawal, error) {
-	return checked(&GenesisWithdrawal{Version: Version, Type: TypeGenesisWithdrawal, Timestamp: ts, GenesisTransactionHash: source, RecipientAddress: r.RecipientAddress, Amount: r.Amount})
+func NewGenesisWithdrawal(ts, until uint64, source [HashSize]byte, r Recipient) (*GenesisWithdrawal, error) {
+	return checked(&GenesisWithdrawal{Version: Version, Type: TypeGenesisWithdrawal, Timestamp: ts, ValidUntilHeight: until, GenesisTransactionHash: source, RecipientAddress: r.RecipientAddress, Amount: r.Amount})
 }
 func NewFeePayment(r Recipient) (*FeePayment, error) {
 	return checked(&FeePayment{Version: Version, Type: TypeFeePayment, RecipientAddress: r.RecipientAddress, Amount: r.Amount})

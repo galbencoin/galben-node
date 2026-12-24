@@ -32,7 +32,7 @@ func TestBlockCommitments(t *testing.T) {
 	one := monetary.Amount{15: 1}
 	h := Header{Version: Version, Height: 1, PreviousBlockHash: first, Timestamp: 300, ActivationTimestamp: 600, PublicKey: pk, FirstBlockHash: first, ActivityProof: proof.ActivityProof, TransactionCount: 3, PowTarget: require(params.Target(1, one))}
 	ctx := h.Context(id)
-	tx := require(transaction.NewTransfer(300, pk, r, one))
+	tx := require(transaction.NewTransfer(300, 10, pk, r, one))
 	if err := ctx.Sign(tx, key); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestBlockCommitments(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := require(b.MarshalBinary())
-	if len(raw) != 7764+7309 || sha3.Sum512(raw[64:3005]) != b.Hash {
+	if len(raw) != 7764+7317 || sha3.Sum512(raw[64:3005]) != b.Hash {
 		t.Fatal("block layout")
 	}
 	if binary.BigEndian.Uint64(raw[65:]) != 1 || binary.BigEndian.Uint32(raw[64+2857:]) != 3 {
@@ -133,5 +133,20 @@ func TestGenesisFormat(t *testing.T) {
 	b.Body[1] = b.Body[0]
 	if b.CheckBody() == nil {
 		t.Fatal("duplicate salt")
+	}
+}
+
+func TestMinimumCountBeforeDecoding(t *testing.T) {
+	h := Header{Height: 10, TransactionCount: 2}
+	if !h.validCount() {
+		t.Fatal("optional stake")
+	}
+	h.Height++
+	if h.validCount() {
+		t.Fatal("missing mandatory stake")
+	}
+	h.TransactionCount++
+	if !h.validCount() {
+		t.Fatal("invalid minimum")
 	}
 }

@@ -23,11 +23,7 @@ func signature(tx Transaction) *identity.Signature {
 	switch t := tx.(type) {
 	case *Transfer:
 		return &t.Signature
-	case *AddressTransfer:
-		return &t.Signature
 	case *BatchTransfer:
-		return &t.Signature
-	case *BatchAddressTransfer:
 		return &t.Signature
 	case *StakeDeposit:
 		return &t.Signature
@@ -115,10 +111,6 @@ func matchesKey(tx Transaction, key identity.PublicKey) bool {
 		return t.SenderPublicKey == key
 	case *StakeDeposit:
 		return t.SenderPublicKey == key
-	case *AddressTransfer:
-		return t.SenderAddress == identity.DeriveAddress(key)
-	case *BatchAddressTransfer:
-		return t.SenderAddress == identity.DeriveAddress(key)
 	}
 	return false
 }
@@ -139,7 +131,7 @@ func (c *Context) Sign(tx Transaction, key *identity.PrivateKey) error {
 	return nil
 }
 
-// Verify requires the caller to resolve address-only senders from the parent state.
+// Verify checks that the supplied key matches the key carried by the transaction.
 func (c *Context) Verify(tx Transaction, key identity.PublicKey) error {
 	msg, domain, err := c.SigningData(tx)
 	if err != nil {

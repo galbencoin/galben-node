@@ -55,3 +55,6 @@ func Verify(key PublicKey, message []byte, ctx string, sig Signature) error {
 	}
 	return nil
 }
+
+// Valid reports whether the private key has been initialized.
+func (sk *PrivateKey) Valid() bool { return sk != nil && sk.key != nil }

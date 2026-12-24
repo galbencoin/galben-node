@@ -37,13 +37,9 @@ func wireSize(data []byte) (int, error) {
 		return GenesisIssuanceSize, nil
 	case TypeGenesisWithdrawal:
 		return GenesisWithdrawalSize, nil
-	case TypeAddressTransfer:
-		return AddressTransferSize, nil
-	case TypeBatchTransfer, TypeBatchAddressTransfer:
-		base, offset := BatchTransferBaseSize, PrefixSize+TimestampSize+identity.PublicKeySize
-		if data[1] == TypeBatchAddressTransfer {
-			base, offset = BatchAddressTransferBaseSize, PrefixSize+TimestampSize+identity.AddressSize
-		}
+	case TypeBatchTransfer:
+		base, offset := BatchTransferBaseSize, PrefixSize+TimestampSize+ValidUntilHeightSize+identity.PublicKeySize
+
 		if len(data) < offset+RecipientCountSize {
 			return 0, io.ErrUnexpectedEOF
 		}
@@ -53,9 +49,10 @@ func wireSize(data []byte) (int, error) {
 	}
 }
 
-func appendBatch(sender []byte, kind uint8, ts uint64, recipients []Recipient, fee, sig []byte) []byte {
+func appendBatch(sender []byte, kind uint8, ts, until uint64, recipients []Recipient, fee, sig []byte) []byte {
 	e := protocol.Encoder{Version, kind}
 	e.Uint64(ts)
+	e.Uint64(until)
 	e = append(e, sender...)
 	e.Uint16(uint16(len(recipients)))
 	for i := range recipients {
@@ -73,18 +70,17 @@ func Marshal(tx Transaction) ([]byte, error) {
 	}
 	switch t := tx.(type) {
 	case *BatchTransfer:
-		return appendBatch(t.SenderPublicKey[:], t.Type, t.Timestamp, t.Recipients, t.Fee[:], t.Signature[:]), nil
-	case *BatchAddressTransfer:
-		return appendBatch(t.SenderAddress[:], t.Type, t.Timestamp, t.Recipients, t.Fee[:], t.Signature[:]), nil
+		return appendBatch(t.SenderPublicKey[:], t.Type, t.Timestamp, t.ValidUntilHeight, t.Recipients, t.Fee[:], t.Signature[:]), nil
 	default:
 		return binary.Append(nil, binary.BigEndian, tx)
 	}
 }
 
 // readBatch receives an exact, preflighted frame from DecodePrefix.
-func readBatch(data, sender, fee, sig []byte) (uint64, []Recipient) {
+func readBatch(data, sender, fee, sig []byte) (uint64, uint64, []Recipient) {
 	ts := binary.BigEndian.Uint64(data[PrefixSize:])
-	data = data[PrefixSize+TimestampSize:]
+	until := binary.BigEndian.Uint64(data[PrefixSize+TimestampSize:])
+	data = data[PrefixSize+TimestampSize+ValidUntilHeightSize:]
 	copy(sender, data)
 	data = data[len(sender):]
 	count := binary.BigEndian.Uint16(data)
@@ -97,7 +93,7 @@ func readBatch(data, sender, fee, sig []byte) (uint64, []Recipient) {
 	}
 	copy(fee, data)
 	copy(sig, data[len(fee):])
-	return ts, recipients
+	return ts, until, recipients
 }
 
 // DecodePrefix consumes one entry from a block body without a length prefix.
@@ -124,19 +120,12 @@ func DecodePrefix(data []byte) (Transaction, int, error) {
 		tx = &GenesisIssuance{}
 	case TypeGenesisWithdrawal:
 		tx = &GenesisWithdrawal{}
-	case TypeAddressTransfer:
-		tx = &AddressTransfer{}
 	case TypeBatchTransfer:
 		tx = &BatchTransfer{Version: Version, Type: TypeBatchTransfer}
-	case TypeBatchAddressTransfer:
-		tx = &BatchAddressTransfer{Version: Version, Type: TypeBatchAddressTransfer}
 	}
 	switch t := tx.(type) {
 	case *BatchTransfer:
-		t.Timestamp, t.Recipients = readBatch(data, t.SenderPublicKey[:], t.Fee[:], t.Signature[:])
-		t.RecipientCount = uint16(len(t.Recipients))
-	case *BatchAddressTransfer:
-		t.Timestamp, t.Recipients = readBatch(data, t.SenderAddress[:], t.Fee[:], t.Signature[:])
+		t.Timestamp, t.ValidUntilHeight, t.Recipients = readBatch(data, t.SenderPublicKey[:], t.Fee[:], t.Signature[:])
 		t.RecipientCount = uint16(len(t.Recipients))
 	default:
 		if _, err := binary.Decode(data, binary.BigEndian, tx); err != nil {

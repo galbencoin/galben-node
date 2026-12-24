@@ -12,6 +12,7 @@ import (
 var (
 	ErrFee       = errors.New("fee outside allowed range")
 	ErrPayment   = errors.New("invalid payment")
+	ErrValidity  = errors.New("transaction outside its inclusion window")
 	ErrTimestamp = errors.New("transaction timestamp exceeds limit")
 )
 
@@ -32,11 +33,7 @@ func TotalFees(txs []Transaction) (monetary.Amount, error) {
 			fee = t.Fee
 		case *StakeDeposit:
 			fee = t.Fee
-		case *AddressTransfer:
-			fee = t.Fee
 		case *BatchTransfer:
-			fee = t.Fee
-		case *BatchAddressTransfer:
 			fee = t.Fee
 		default:
 			continue
@@ -64,7 +61,7 @@ func checkPayments(sender identity.Address, rs []Recipient, fee monetary.Amount)
 	return nil
 }
 
-// ValidateBasic is independent of balances, key registration and signature checks.
+// ValidateBasic is independent of balances and signature checks.
 func ValidateBasic(tx Transaction) error {
 	switch t := tx.(type) {
 	case *Transfer:
@@ -72,11 +69,6 @@ func ValidateBasic(tx Transaction) error {
 			return ErrFormat
 		}
 		return checkPayments(identity.DeriveAddress(t.SenderPublicKey), []Recipient{{t.RecipientAddress, t.Amount}}, t.Fee)
-	case *AddressTransfer:
-		if t == nil || t.Version != Version || t.Type != TypeAddressTransfer {
-			return ErrFormat
-		}
-		return checkPayments(t.SenderAddress, []Recipient{{t.RecipientAddress, t.Amount}}, t.Fee)
 	case *BatchTransfer:
 		if t == nil || t.Version != Version || t.Type != TypeBatchTransfer || int(t.RecipientCount) != len(t.Recipients) {
 			return ErrFormat
@@ -85,14 +77,6 @@ func ValidateBasic(tx Transaction) error {
 			return err
 		}
 		return checkPayments(identity.DeriveAddress(t.SenderPublicKey), t.Recipients, t.Fee)
-	case *BatchAddressTransfer:
-		if t == nil || t.Version != Version || t.Type != TypeBatchAddressTransfer || int(t.RecipientCount) != len(t.Recipients) {
-			return ErrFormat
-		}
-		if _, err := batchSize(BatchAddressTransferBaseSize, len(t.Recipients)); err != nil {
-			return err
-		}
-		return checkPayments(t.SenderAddress, t.Recipients, t.Fee)
 	case *FeePayment:
 		if t == nil || t.Version != Version || t.Type != TypeFeePayment {
 			return ErrFormat
@@ -137,42 +121,50 @@ func ValidateBasic(tx Transaction) error {
 	return nil
 }
 
-func timestamp(tx Transaction) (uint64, bool) {
-	switch t := tx.(type) {
-	case *Transfer:
-		return t.Timestamp, true
-	case *AddressTransfer:
-		return t.Timestamp, true
-	case *BatchTransfer:
-		return t.Timestamp, true
-	case *BatchAddressTransfer:
-		return t.Timestamp, true
-	case *GenesisWithdrawal:
-		return t.Timestamp, true
+func CheckValidity(height, until uint64) error {
+	if height == 0 || height > until || until-height >= MaxTransactionValidityBlocks {
+		return ErrValidity
 	}
-	return 0, false
+	return nil
 }
 
-func ValidateStandalone(tx Transaction, now uint64) error {
+func timing(tx Transaction) (uint64, uint64, bool) {
+	switch t := tx.(type) {
+	case *Transfer:
+		return t.Timestamp, t.ValidUntilHeight, true
+	case *BatchTransfer:
+		return t.Timestamp, t.ValidUntilHeight, true
+	case *GenesisWithdrawal:
+		return t.Timestamp, t.ValidUntilHeight, true
+	}
+	return 0, 0, false
+}
+
+// ValidateStandalone takes the next height on the active branch.
+func ValidateStandalone(tx Transaction, now, nextHeight uint64) error {
 	if err := ValidateBasic(tx); err != nil {
 		return err
 	}
-	ts, ok := timestamp(tx)
+	ts, until, ok := timing(tx)
 	if !ok {
 		return ErrFormat
 	}
 	if !protocol.WithinClockLimit(ts, now) {
 		return ErrTimestamp
 	}
-	return nil
+	return CheckValidity(nextHeight, until)
 }
 
-func ValidateInBlock(tx Transaction, created uint64) error {
+func ValidateInBlock(tx Transaction, created, height uint64) error {
 	if err := ValidateBasic(tx); err != nil {
 		return err
 	}
-	if ts, ok := timestamp(tx); ok && ts > created {
+	ts, until, ok := timing(tx)
+	if !ok {
+		return nil
+	}
+	if ts > created {
 		return ErrTimestamp
 	}
-	return nil
+	return CheckValidity(height, until)
 }

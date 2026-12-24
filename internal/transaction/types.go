@@ -16,6 +16,7 @@ type Transfer struct {
 	Version          uint8
 	Type             uint8
 	Timestamp        uint64
+	ValidUntilHeight uint64
 	SenderPublicKey  [identity.PublicKeySize]byte
 	RecipientAddress [identity.AddressSize]byte
 	Amount           monetary.Amount
@@ -62,45 +63,22 @@ type GenesisWithdrawal struct {
 	Version                uint8
 	Type                   uint8
 	Timestamp              uint64
+	ValidUntilHeight       uint64
 	GenesisTransactionHash [HashSize]byte
 	RecipientAddress       [identity.AddressSize]byte
 	Amount                 monetary.Amount
 }
 
-// AddressTransfer (0x07) identifies the sender by registered address.
-type AddressTransfer struct {
-	Version          uint8
-	Type             uint8
-	Timestamp        uint64
-	SenderAddress    [identity.AddressSize]byte
-	RecipientAddress [identity.AddressSize]byte
-	Amount           monetary.Amount
-	Fee              monetary.Amount
-	Signature        [identity.SignatureSize]byte
-}
-
 // BatchTransfer (0x08) identifies the sender by public key.
 // RecipientCount must match len(Recipients) and be in the range [2, 100].
 type BatchTransfer struct {
-	Version         uint8
-	Type            uint8
-	Timestamp       uint64
-	SenderPublicKey [identity.PublicKeySize]byte
-	RecipientCount  uint16
-	Recipients      []Recipient
-	Fee             monetary.Amount
-	Signature       [identity.SignatureSize]byte
-}
-
-// BatchAddressTransfer (0x09) identifies the sender by registered address.
-// RecipientCount must match len(Recipients) and be in the range [2, 100].
-type BatchAddressTransfer struct {
-	Version        uint8
-	Type           uint8
-	Timestamp      uint64
-	SenderAddress  [identity.AddressSize]byte
-	RecipientCount uint16
-	Recipients     []Recipient
-	Fee            monetary.Amount
-	Signature      [identity.SignatureSize]byte
+	Version          uint8
+	Type             uint8
+	Timestamp        uint64
+	ValidUntilHeight uint64
+	SenderPublicKey  [identity.PublicKeySize]byte
+	RecipientCount   uint16
+	Recipients       []Recipient
+	Fee              monetary.Amount
+	Signature        [identity.SignatureSize]byte
 }

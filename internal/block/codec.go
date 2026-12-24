@@ -56,7 +56,11 @@ func (h *Header) validCount() bool {
 	if h.Height == 0 {
 		return h.TransactionCount == monetary.GenesisTransactionCount
 	}
-	return h.TransactionCount >= RewardPaymentCount && h.TransactionCount <= MaxTransactionsPerBlock
+	minimum := uint32(RewardPaymentCount)
+	if h.Height >= pos.StakeActivationHeight {
+		minimum++
+	}
+	return h.TransactionCount >= minimum && h.TransactionCount <= MaxTransactionsPerBlock
 }
 
 func (b *Block) CheckBody() error {
@@ -68,7 +72,7 @@ func (b *Block) CheckBody() error {
 	deposits := 0
 	salts := make(map[[transaction.GenesisSaltSize]byte]bool)
 	for i, tx := range b.Body {
-		if err := transaction.ValidateInBlock(tx, h.Timestamp); err != nil {
+		if err := transaction.ValidateInBlock(tx, h.Timestamp, h.Height); err != nil {
 			return fmt.Errorf("transaction %d: %w", i, err)
 		}
 		if h.Height == 0 {
