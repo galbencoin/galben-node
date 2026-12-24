@@ -6,6 +6,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/cockroachdb/pebble/v2"
+
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/config"
 	"galben.org/node/internal/crypto"
@@ -47,6 +49,8 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 	validator := must(validation.New(c.Validation))
 	pay := identity.Address{42}
 	var ids []state.Hash
+	views := []*state.View{v}
+	var frames [][]byte
 	for i := range 5 {
 		now := uint64(i * 300)
 		j := must(mining.Build(v, mempool.New(validator, v, 1024), key.PublicKey(), pay, nil, now))
@@ -66,17 +70,58 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 		check(t, s.Save(&b, v, next))
 		check(t, s.Activate(v.Tip(), next))
 		ids = append(ids, next.Tip())
+		views = append(views, next)
+		frames = append(frames, raw)
 		v = next
-		if i == 1 {
-			check(t, s.Snapshot(v))
-		}
+	}
+	if s.Earliest() != 0 {
+		t.Fatal("initial suffix")
 	}
 	limit := s.used - 1
 	check(t, s.prune(limit, func() bool { return true }))
 	if s.used != limit+1 {
 		t.Fatal("ignored foreground")
 	}
+	// Interrupt immediately after a durable move, then reopen before cleanup.
+	original := make(map[Hash]liveRecord)
+	for id, r := range s.live {
+		original[id] = r
+	}
+	moved := false
+	check(t, s.prune(limit, func() bool {
+		for id, r := range s.live {
+			old := original[id]
+			if old.body != r.body || len(r.undo) > 0 && old.undo[0] != r.undo[0] {
+				moved = true
+				return true
+			}
+		}
+		return false
+	}))
+	if !moved {
+		t.Fatal("no surviving record moved")
+	}
+	check(t, s.Close())
+	s = must(Open(c, net))
+	for id, r := range s.live {
+		if len(must(s.Block(id))) == 0 {
+			t.Fatal("body lost after move")
+		}
+		if len(r.undo) > 0 && len(must(s.Undo(id))) == 0 {
+			t.Fatal("undo lost after move")
+		}
+	}
 	check(t, s.prune(limit, nil))
+	earliest := s.Earliest()
+	if earliest == 0 || earliest > v.Height() {
+		t.Fatal("pruned suffix", earliest)
+	}
+	for i, id := range ids {
+		_, err := s.Block(id)
+		if (err == nil) != (uint64(i+1) >= earliest) {
+			t.Fatal(i, err)
+		}
+	}
 	if s.used > limit*9/10 {
 		t.Fatal("budget")
 	}
@@ -98,11 +143,41 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 	if _, err := s.Block(ids[0]); !errors.Is(err, ErrMissing) {
 		t.Fatal("pruning disabled restored history")
 	}
-	if must(s.Restore()).Tip() != v.Tip() || must(s.Checkpoint(3)).Height() != 2 {
+	if s.Earliest() != earliest || must(s.Restore()).Tip() != v.Tip() {
 		t.Fatal("recovery")
 	}
 	if must(v.Undo(must(s.Undo(v.Tip())))).Tip() != ids[3] {
 		t.Fatal("undo")
+	}
+	for i := int(earliest) - 2; i >= 0; i-- {
+		var b block.Block
+		check(t, b.UnmarshalBinary(frames[i]))
+		check(t, s.Save(&b, views[i], views[i+1]))
+		if _, ok := s.alternatives[b.Hash]; ok {
+			t.Fatal("active marked as alternative")
+		}
+	}
+	usage := must(s.Usage())
+	if usage.LiveBytes != s.used || usage.SegmentBytes < usage.LiveBytes {
+		t.Fatal(usage)
+	}
+	if s.Earliest() != 0 || len(s.Pending()) != 0 {
+		t.Fatal("rehydrated suffix")
+	}
+	// Simulate an interrupted generation build and a database from version one.
+	check(t, s.db.Set(at('H'+1-s.generation, 1), []byte("partial"), pebble.Sync))
+	fingerprint := must(s.get([]byte("network")))
+	copy(fingerprint, "GLB5:1")
+	check(t, s.db.Set([]byte("network"), fingerprint, pebble.Sync))
+	for range 2 {
+		check(t, s.Close())
+		s = must(Open(c, net))
+		if !bytes.Equal(must(s.Restore()).Metadata(), v.Metadata()) || s.Earliest() != 0 {
+			t.Fatal("migration changed state")
+		}
+		if _, err := s.get(at('H'+1-s.generation, 1)); !errors.Is(err, ErrMissing) {
+			t.Fatal("inactive generation retained")
+		}
 	}
 	for _, hash := range []Hash{v.Tip(), g.Hash} {
 		if len(must(s.Block(hash))) == 0 {

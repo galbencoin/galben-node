@@ -17,6 +17,11 @@ func TestEligibleOrder(t *testing.T) {
 	if Choose([]Rank{b, c, d, a}) != 3 || Choose([]Rank{b, c, d}) != 2 || Choose([]Rank{b, c}) != 1 {
 		t.Fatal("tie order")
 	}
+	b.Work = big.NewInt(9)
+	if Choose([]Rank{a, b}) != 1 {
+		t.Fatal("equal height work comparison")
+	}
+	b.Work = big.NewInt(8)
 	b.Height = 9
 	if Choose([]Rank{a, b}) != 1 {
 		t.Fatal("height")

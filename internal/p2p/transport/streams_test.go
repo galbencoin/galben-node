@@ -7,15 +7,20 @@ import (
 
 func TestSharedBudget(t *testing.T) {
 	b := NewBudget(1024)
-	if !b.Take(1024) || b.Take(1) || b.Take(-1) {
+	done := b.Acquire(1024)
+	if done == nil || b.Acquire(1) != nil || b.Acquire(-1) != nil {
 		t.Fatal("limit")
 	}
-	b.Release(1024)
+	done()
+	done()
+	if used, duplicates := b.Stats(); used != 0 || duplicates != 1 {
+		t.Fatal(used, duplicates)
+	}
 	var wg sync.WaitGroup
 	for range 64 {
 		wg.Go(func() {
-			if b.Take(128) {
-				b.Release(128)
+			if release := b.Acquire(128); release != nil {
+				release()
 			}
 		})
 	}

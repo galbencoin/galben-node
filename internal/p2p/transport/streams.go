@@ -28,21 +28,48 @@ type RemoteError byte
 
 func (e RemoteError) Error() string { return fmt.Sprintf("remote P2P error %d", e) }
 
-type Budget struct{ available atomic.Int64 }
+type Budget struct {
+	capacity              int64
+	available, duplicates atomic.Int64
+}
 
-func NewBudget(n int64) *Budget { b := new(Budget); b.available.Store(n); return b }
-func (b *Budget) Take(n int) bool {
+func NewBudget(n int64) *Budget {
+	b := &Budget{capacity: max(0, n)}
+	b.available.Store(b.capacity)
+	return b
+}
+
+// Acquire returns a transferable permit. Only its first release restores bytes.
+func (b *Budget) Acquire(n int) func() {
+	return b.acquire(n, 0)
+}
+
+// Keep space for status and error messages while assembling compact blocks.
+func (b *Budget) AcquireAssembly(n int) func() { return b.acquire(n, 64<<10) }
+
+func (b *Budget) acquire(n int, margin int64) func() {
 	for {
 		left := b.available.Load()
-		if n < 0 || left < int64(n) {
-			return false
+		if n < 0 || left-margin < int64(n) {
+			return nil
 		}
 		if b.available.CompareAndSwap(left, left-int64(n)) {
-			return true
+			break
 		}
 	}
+	var returned atomic.Bool
+	return func() {
+		if returned.Swap(true) {
+			b.duplicates.Add(1)
+			return
+		}
+		b.available.Add(int64(n))
+	}
 }
-func (b *Budget) Release(n int) { b.available.Add(int64(n)) }
+
+func (b *Budget) Stats() (used, duplicates int64) {
+	return b.capacity - b.available.Load(), b.duplicates.Load()
+}
 
 type Transport struct {
 	host.Host
@@ -144,10 +171,11 @@ func (s *Stream) Receive(expected byte, reply bool) ([]byte, func(), error) {
 	if e != nil {
 		return nil, nil, e
 	}
-	if !s.t.Memory.Take(n) {
+	done := s.t.Memory.Acquire(n)
+	if done == nil {
 		return nil, nil, p2p.ErrBusy
 	}
-	done := func() { s.t.Memory.Release(n) }
+
 	p := make([]byte, n)
 	if _, e = io.ReadFull(s, p); e != nil {
 		done()
@@ -163,7 +191,7 @@ func (s *Stream) Receive(expected byte, reply bool) ([]byte, func(), error) {
 		return nil, nil, p2p.ErrInvalid
 	}
 	if reply && k == p2p.MessageError {
-		done()
+		defer done()
 		if p[0] < 1 || p[0] > 6 {
 			return nil, nil, p2p.ErrInvalid
 		}

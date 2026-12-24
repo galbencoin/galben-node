@@ -133,10 +133,11 @@ func (s *Service) serve(k byte, b []byte) ([]byte, byte, func()) {
 			cost += p2p.MaxGossipPayloadSize
 		}
 	}
-	if !s.host.Memory.Take(cost) {
+	free := s.host.Memory.Acquire(cost)
+	if free == nil {
 		return nil, p2p.ErrorTemporarilyUnavailable, nil
 	}
-	free := func() { s.host.Memory.Release(cost) }
+
 	switch k {
 	case p2p.MessageGetHeaders:
 		loc, e := p2p.ParseLocator(b, s.net.GenesisBlockHash)

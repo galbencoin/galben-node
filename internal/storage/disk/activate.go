@@ -1,6 +1,7 @@
 package disk
 
 import (
+	"bytes"
 	"errors"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -117,11 +118,18 @@ func (s *Store) Activate(previous Hash, v *state.View) error {
 			}
 		}
 	}
-	if err = batch.Set([]byte("current"), append([]byte{g}, v.Metadata()...), nil); err != nil {
+	if err = batch.Delete(key('J', v.Tip()), nil); err != nil {
+		return err
+	}
+	marker := append([]byte{g}, v.Metadata()...)
+	if err = batch.Set([]byte("current"), marker, nil); err != nil {
 		return err
 	}
 	if err = batch.Commit(pebble.Sync); err != nil {
-		return err
+		current, readErr := s.get([]byte("current"))
+		if readErr != nil || !bytes.Equal(current, marker) {
+			return errors.Join(err, readErr)
+		}
 	}
 	if alternatives != nil {
 		s.alternatives = alternatives
@@ -131,6 +139,10 @@ func (s *Store) Activate(previous Hash, v *state.View) error {
 	s.tip = v.Tip()
 	s.initialized = true
 	s.generation = g
+	delete(s.intents, s.tip)
+	if alternatives != nil {
+		s.updateEarliest()
+	}
 	return nil
 }
 

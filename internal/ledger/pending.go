@@ -24,22 +24,39 @@ func (l *Ledger) Submit(raw []byte) validation.Result {
 // Validation against immutable parents can proceed concurrently. Serialize
 // only the handoff to fork choice and the durable commit.
 func (l *Ledger) submit(raw []byte, expected *state.View) validation.Result {
-	l.mu.RLock()
-	parent, r := l.enqueue(raw, expected)
-	l.mu.RUnlock()
+	// Local jobs must retain their exact parent through queue insertion.
+	var parent *state.View
+	var r validation.Result
+	if expected != nil {
+		l.mu.RLock()
+		if l.closed {
+			l.mu.RUnlock()
+			return validation.Result{Err: disk.ErrClosed}
+		}
+		if expected != l.active {
+			l.mu.RUnlock()
+			return validation.Result{Err: state.ErrParent}
+		}
+		parent, r = expected, l.queue.Submit(expected, raw)
+		l.mu.RUnlock()
+		if r.Status != validation.Valid && r.Status != validation.PendingActivation && r.Status != validation.PendingValidation {
+			return r
+		}
+	} else {
+		parent, r = l.enqueue(raw)
+	}
 	if parent == nil && r.Status != validation.MissingContext {
 		return r
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed {
+	l.mu.RLock()
+	closed := l.closed
+	l.mu.RUnlock()
+	if closed {
 		return validation.Result{Err: disk.ErrClosed}
 	}
-	if expected != nil && expected != l.active {
-		return validation.Result{Err: state.ErrParent}
-	}
+
 	if parent == nil {
-		if errors.Is(r.Err, state.ErrContext) {
+		if errors.Is(r.Err, state.ErrContext) || errors.Is(r.Err, ErrDeferred) {
 			deferred := l.queue.DeferContext(raw)
 			if deferred.Status != validation.MissingContext {
 				return deferred
@@ -64,11 +81,12 @@ func (l *Ledger) submit(raw []byte, expected *state.View) validation.Result {
 	return r
 }
 
-func (l *Ledger) enqueue(raw []byte, expected *state.View) (*state.View, validation.Result) {
-	if expected != nil && expected != l.active {
-		return nil, validation.Result{Err: state.ErrParent}
-	}
-	if l.closed {
+func (l *Ledger) enqueue(raw []byte) (*state.View, validation.Result) {
+	l.mu.RLock()
+	base, closed := l.active, l.closed
+	l.mu.RUnlock()
+
+	if closed {
 		return nil, validation.Result{Err: disk.ErrClosed}
 	}
 	if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize {
@@ -85,7 +103,7 @@ func (l *Ledger) enqueue(raw []byte, expected *state.View) (*state.View, validat
 			return nil, validation.Result{Status: validation.Duplicate}
 		}
 	}
-	parent, _, err := l.resolve(h.PreviousBlockHash, false)
+	parent, _, err := l.resolve(base, h.PreviousBlockHash, false)
 	if err != nil {
 		return nil, validation.Result{Status: validation.MissingContext, Err: err}
 	}
@@ -99,26 +117,36 @@ func (l *Ledger) enqueue(raw []byte, expected *state.View) (*state.View, validat
 func (l *Ledger) Process() error {
 	l.busy.Add(1)
 	defer l.busy.Add(-1)
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	l.mu.RLock()
 	if l.closed {
+		l.mu.RUnlock()
 		return disk.ErrClosed
 	}
-	var err error
-	for _, id := range l.order() {
+	ids := l.order()
+	l.mu.RUnlock()
+	err := l.recoverPending()
+	l.report("recovery", err)
+	for _, id := range ids {
 		if e := l.process(id); e != nil {
 			err = errors.Join(err, e)
 		}
 	}
+	l.retryDetached(true)
 	return err
 }
 
 func (l *Ledger) process(id state.Hash) error {
-	parent, fork, err := l.resolve(id, true)
+	base := l.View()
+	parent, fork, err := l.resolve(base, id, true)
 	if err != nil {
 		return err
 	}
-	l.queue.RetryFuture(parent)
+	var promotion error
+	for _, retry := range l.queue.RetryFuture(parent) {
+		if retry.Status == validation.ResourceLimit || retry.Status == validation.MissingContext {
+			promotion = retry.Err
+		}
+	}
 	for {
 		r, raw, ok := l.queue.Take(parent)
 		if !ok {
@@ -126,23 +154,31 @@ func (l *Ledger) process(id state.Hash) error {
 		}
 		var b block.Block
 		if err = b.UnmarshalBinary(raw); err != nil {
+			l.queue.Release(state.Hash(raw[:block.HashSize]))
 			return err
 		}
 		if err = l.db.Save(&b, parent, r.View()); err != nil {
 			l.queue.Release(b.Hash)
 			return err
 		}
+		l.mu.Lock()
 		l.dirty = true
-		if err = l.publish(r.View(), fork); err != nil {
+		l.mu.Unlock()
+		if err = l.publish(base, r.View(), fork); err != nil {
 			l.queue.Release(b.Hash)
 			return err
 		}
+		l.queue.Confirm(b.Hash)
+		if l.View() == r.View() {
+			base = r.View()
+		}
 	}
-	if !l.queue.HasParent(id) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.queue.Retire(id) {
 		delete(l.pending, id)
-		l.queue.Retire(id)
 	}
-	return nil
+	return promotion
 }
 
 func (l *Ledger) order() []state.Hash {
@@ -155,7 +191,9 @@ func (l *Ledger) order() []state.Hash {
 }
 
 func (l *Ledger) schedule(id state.Hash) {
-	if l.pending[id] == 0 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.pending[id] == 0 && l.queue.HasParent(id) {
 		l.sequence++
 		l.pending[id] = l.sequence
 	}

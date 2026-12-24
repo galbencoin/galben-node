@@ -42,10 +42,24 @@ type remote struct {
 	id       peer.ID
 	status   p2p.Status
 	failures int
-	stalled  int
 	latency  time.Duration
 }
+
+// Progress is a local diagnostic. TargetHeight is a peer claim.
+type Progress struct {
+	Target, Dependency            p2p.Hash
+	TargetHeight, ValidatedHeight uint64
+	Err                           error
+}
+
+func (s *Service) Progress() Progress {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.progress
+}
+
 type Service struct {
+	progress                                         Progress
 	reconstructions                                  chan struct{}
 	Ledger                                           *ledger.Ledger
 	cfg                                              config.P2P
@@ -64,6 +78,8 @@ type Service struct {
 	phase                                            State
 	wake                                             chan struct{}
 	downloads, requests, pages, control, bulk, small chan struct{}
+	processing, saving                               atomic.Bool
+	processErr, saveErr                              error
 	syncing, dialing, again                          atomic.Bool
 	lastPool                                         time.Time
 	pending                                          map[identity.Address]*rate.Limiter
@@ -109,7 +125,7 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 			s.Close()
 		}
 	}()
-	s.Ledger, e = ledger.Open(c, net, raw, s.fetch, clock)
+	s.Ledger, e = ledger.Open(c, net, raw, nil, clock)
 	if e != nil {
 		return nil, e
 	}
@@ -117,6 +133,7 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 	if e != nil {
 		return nil, e
 	}
+	s.Ledger.SetFetcher(s.fetch)
 	s.book, e = discovery.Open(ctx, s.host.Host, dir, net, c.P2P.MaxKnownPeers)
 	if e != nil {
 		return nil, e
@@ -164,6 +181,7 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 				delete(s.peers, c.RemotePeer())
 				if len(s.peers) == 0 && !s.closed {
 					s.phase = Offline
+					s.progress = Progress{}
 					s.lastPool = time.Time{}
 				}
 				s.mu.Unlock()
@@ -227,6 +245,9 @@ func (s *Service) set(st State) {
 			st = Offline
 		}
 		s.phase = st
+		if st == Offline {
+			s.progress = Progress{}
+		}
 	}
 }
 func (s *Service) allowed(id peer.ID) bool {
@@ -246,10 +267,14 @@ func (s *Service) register(id peer.ID, st p2p.Status) bool {
 		return false
 	}
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
 	r := s.peers[id]
 	r.id = id
 	if r.status.Tip != st.Tip {
-		r.stalled = 0
+		s.phase = SyncingHeaders
 	}
 	r.status = st
 	s.peers[id] = r
@@ -318,10 +343,13 @@ func (s *Service) loop() {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	previous := s.Ledger.View().Tip()
-	for i := 0; ; i++ {
-		if i%5 == 0 && s.dialing.CompareAndSwap(false, true) {
+	dial := func() {
+		if s.dialing.CompareAndSwap(false, true) {
 			s.run(func() { defer s.dialing.Store(false); s.book.Dial(s.ctx, s.host.Host, s.cfg.MaxOutbound) })
 		}
+	}
+	dial()
+	for i := 0; ; i++ {
 		select {
 		case <-s.ctx.Done():
 			return
@@ -343,8 +371,21 @@ func (s *Service) loop() {
 			continue
 		case <-tick.C:
 		}
-		if e := s.Ledger.Process(); e != nil {
-			continue
+		if (i+1)%5 == 0 {
+			dial()
+		}
+		if s.processing.CompareAndSwap(false, true) {
+			s.run(func() {
+				defer s.processing.Store(false)
+				err := s.Ledger.Process()
+				s.mu.Lock()
+				recovered := s.processErr != nil && err == nil
+				s.processErr = err
+				s.mu.Unlock()
+				if recovered || err != nil && i%5 == 0 {
+					s.signal()
+				}
+			})
 		}
 		current := s.Ledger.View().Tip()
 		if (i+1)%30 == 0 || previous != current {
@@ -363,8 +404,23 @@ func (s *Service) loop() {
 		}
 		if (i+1)%60 == 0 {
 			s.host.Guard.Sweep()
-			s.book.Save()
+			if s.saving.CompareAndSwap(false, true) {
+				s.run(func() {
+					defer s.saving.Store(false)
+					err := s.book.Save()
+					s.mu.Lock()
+					s.saveErr = err
+					s.mu.Unlock()
+				})
+			}
 			s.signal()
 		}
 	}
+}
+
+func (s *Service) MaintenanceError() error {
+	s.mu.Lock()
+	pending, save, syncErr := s.processErr, s.saveErr, s.progress.Err
+	s.mu.Unlock()
+	return errors.Join(pending, save, syncErr, s.Ledger.MaintenanceError())
 }

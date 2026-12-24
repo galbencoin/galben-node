@@ -4,6 +4,7 @@ import (
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/p2p"
 	"galben.org/node/internal/state"
+	"galben.org/node/internal/transaction"
 	"galben.org/node/internal/validation"
 )
 
@@ -39,3 +40,11 @@ func (l *Ledger) FrameSize(id state.Hash) int {
 	}
 	return 0
 }
+
+func (l *Ledger) CheckTransaction(tx transaction.Transaction) validation.Result {
+	return l.validator.ValidateTransaction(l.View(), tx, l.now())
+}
+
+func (l *Ledger) HasPendingActivation() bool { return l.db.HasPending() }
+
+func (l *Ledger) MatchBatch(keys []p2p.Short) [][]byte { return l.pool.MatchBatch(keys) }

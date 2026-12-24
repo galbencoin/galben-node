@@ -1,7 +1,9 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -14,7 +16,13 @@ import (
 	"golang.org/x/time/rate"
 )
 
+var ErrRelayDeferred = errors.New("transaction admitted but relay deferred")
+
 func (s *Service) admit(raw []byte, expected *p2p.ID) (bool, error) {
+	return s.admitForRelay(raw, expected, false)
+}
+
+func (s *Service) admitForRelay(raw []byte, expected *p2p.ID, local bool) (bool, error) {
 	tx, e := transaction.Unmarshal(raw)
 	if e != nil || !p2p.Individual(tx.TypeCode()) {
 		return false, p2p.ErrInvalid
@@ -27,6 +35,17 @@ func (s *Service) admit(raw []byte, expected *p2p.ID) (bool, error) {
 		}
 	}
 	r := s.Ledger.Add(tx)
+	if local && r.Status == validation.Duplicate {
+		ctx := transaction.Context{ChainID: s.net.ChainID}
+		id, err := ctx.Hash(tx)
+		if err != nil {
+			return false, err
+		}
+		if !bytes.Equal(s.Ledger.PoolRaw(id), raw) {
+			return false, p2p.ErrInvalid
+		}
+		r = s.Ledger.CheckTransaction(tx)
+	}
 	if r.Status == validation.PendingFunding {
 		var a identity.Address
 		switch t := tx.(type) {
@@ -57,15 +76,22 @@ func (s *Service) admit(raw []byte, expected *p2p.ID) (bool, error) {
 	return r.Status == validation.Valid, r.Err
 }
 func (s *Service) BroadcastTransaction(tx transaction.Transaction) error {
+	return s.broadcast(tx, func(raw []byte) error { return gossip.Publish(s.ctx, s.topics.Tx, raw) })
+}
+
+func (s *Service) broadcast(tx transaction.Transaction, publish func([]byte) error) error {
 	raw, e := transaction.Marshal(tx)
 	if e != nil {
 		return e
 	}
-	ok, e := s.admit(raw, nil)
+	ok, e := s.admitForRelay(raw, nil, true)
 	if !ok {
+		if e == nil {
+			return ErrRelayDeferred
+		}
 		return e
 	}
-	return gossip.Publish(s.ctx, s.topics.Tx, raw)
+	return publish(raw)
 }
 func (s *Service) syncPool(list []remote) {
 	s.mu.Lock()

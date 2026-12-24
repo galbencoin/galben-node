@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 )
 
@@ -66,7 +67,7 @@ func loadP2P(get func(string, string) string, count func(string, uint64) int) (P
 	return p, nil
 }
 func (p P2P) Validate() error {
-	if p.Port < 1 || p.Port > 65535 || p.MemoryMiB < 272 || p.UploadMiBPerSecond < 0 || p.DownloadMiBPerSecond < 0 {
+	if p.Port < 1 || p.Port > 65535 || p.MemoryMiB < 272 || int64(p.MemoryMiB) > math.MaxInt64/MiB || p.UploadMiBPerSecond > math.MaxInt/MiB || p.DownloadMiBPerSecond > math.MaxInt/MiB || p.UploadMiBPerSecond < 0 || p.DownloadMiBPerSecond < 0 {
 		return fmt.Errorf("invalid P2P port or transfer budget")
 	}
 	if p.MaxPeers < 1 || p.MaxPeers > 65535 || p.MaxInbound < 0 || p.MaxInbound > p.MaxPeers || p.MinOutbound < 1 || p.MaxOutbound < p.MinOutbound || p.MaxOutbound > p.MaxPeers || p.MaxInbound+p.MinOutbound > p.MaxPeers || p.MaxPeersPerIP < 1 || p.MaxOutboundPeersPerIPv4Subnet < 1 || p.MaxOutboundPeersPerIPv6Subnet < 1 || p.MaxKnownPeers < 1 {

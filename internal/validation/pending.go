@@ -27,6 +27,7 @@ type entry struct {
 	owner             producer
 	order, activation uint64
 	work              *big.Int
+	claimed           bool
 }
 type reservation struct {
 	hash                        state.Hash
@@ -36,7 +37,7 @@ type reservation struct {
 }
 
 func (r reservation) live(now uint64) bool {
-	return r.open && now >= r.received && now-r.received < p2p.BlockReconstructionTimeout
+	return r.open && now >= r.received && now-r.received < p2p.BlockReconstructionTimeout*uint64(time.Second)
 }
 
 // Pending keeps immutable wire frames, not unbounded provisional account trees.
@@ -45,6 +46,8 @@ type Pending struct {
 	mu        sync.Mutex
 	validator *Validator
 	now       func() uint64
+	elapsed   func() uint64
+	spent     map[producer]bool
 	seq, used uint64
 	ready     map[producer]*entry
 	future    map[state.Hash]*entry
@@ -57,7 +60,8 @@ func (v *Validator) NewPending(now func() uint64) *Pending {
 	if now == nil {
 		now = func() uint64 { return uint64(time.Now().Unix()) }
 	}
-	return &Pending{
+	start := time.Now()
+	return &Pending{elapsed: func() uint64 { return uint64(time.Since(start)) }, spent: make(map[producer]bool),
 		validator: v, now: now,
 		ready:     make(map[producer]*entry),
 		future:    make(map[state.Hash]*entry),
@@ -84,7 +88,7 @@ func (q *Pending) Arrival() Arrival {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.seq++
-	return Arrival{q.seq, q.now()}
+	return Arrival{q.seq, q.elapsed()}
 }
 
 func (q *Pending) ReserveArrival(h block.Header, hash state.Hash, a Arrival) bool {
@@ -94,15 +98,30 @@ func (q *Pending) ReserveArrival(h block.Header, hash state.Hash, a Arrival) boo
 		return false
 	}
 	k := owner(&h)
-	if _, used := q.reserved[k]; used || q.ready[k] != nil || len(q.reserved) >= q.validator.limits.MaxPendingBlocks {
+	q.expire()
+	if q.spent[k] || len(q.spent) >= 8*q.validator.limits.MaxPendingBlocks || q.ready[k] != nil || len(q.reserved) >= q.validator.limits.MaxPendingBlocks {
 		return false
 	}
 	work, err := chain.BlockWork(h.Height, h.PowTarget)
 	if err != nil || h.Height == 0 {
 		return false
 	}
-	q.reserved[k] = reservation{hash, work, a.order, a.received, h.ActivationTimestamp, true}
+	r := reservation{hash, work, a.order, a.received, h.ActivationTimestamp, true}
+	q.spent[k] = true
+	if !r.live(q.elapsed()) {
+		return false
+	}
+	q.reserved[k] = r
 	return true
+}
+
+func (q *Pending) expire() {
+	now := q.elapsed()
+	for k, r := range q.reserved {
+		if !r.live(now) {
+			delete(q.reserved, k)
+		}
+	}
 }
 
 func (q *Pending) Cancel(h block.Header, hash state.Hash) {
@@ -110,8 +129,7 @@ func (q *Pending) Cancel(h block.Header, hash state.Hash) {
 	defer q.mu.Unlock()
 	k := owner(&h)
 	if r, ok := q.reserved[k]; ok && r.hash == hash {
-		r.open = false
-		q.reserved[k] = r
+		delete(q.reserved, k)
 	}
 }
 
@@ -167,27 +185,31 @@ func (q *Pending) Submit(parent *state.View, raw []byte) Result {
 		q.used += size
 		return r
 	}
-	if old := q.future[hash]; old != nil {
-		delete(q.future, hash)
-		q.used -= uint64(len(old.raw))
+	old := q.future[hash]
+	available := l.MaxPendingBlocksMemory - q.used
+	if old != nil {
+		available += uint64(len(old.raw))
 	}
 	if q.ready[k] != nil {
 		return Result{Status: Duplicate}
 	}
-	if len(q.ready) >= l.MaxPendingBlocks || size > l.MaxPendingBlocksMemory-q.used {
+	if len(q.ready) >= l.MaxPendingBlocks || size > available {
 		return full
+	}
+	if old != nil {
+		delete(q.future, hash)
+		q.used -= uint64(len(old.raw))
 	}
 	q.seq++
 	order := q.seq
 	if res, ok := q.reserved[k]; ok {
-		if res.hash == hash && res.live(q.now()) {
+		if res.hash == hash && res.live(q.elapsed()) {
 			order = res.order
 		}
-		res.open = false
-		q.reserved[k] = res
+		delete(q.reserved, k)
 	}
 	work := new(big.Int).Sub(r.View().Work(), parent.Work())
-	q.ready[k] = &entry{bytes.Clone(raw), hash, k, order, h.ActivationTimestamp, work}
+	q.ready[k] = &entry{bytes.Clone(raw), hash, k, order, h.ActivationTimestamp, work, false}
 	q.used += size
 	// Activation is mediated by Take, which rechecks the context.
 	return Result{Status: r.Status}
@@ -201,17 +223,26 @@ func (q *Pending) RetryFuture(parent *state.View) []Result {
 	q.mu.Lock()
 	now := q.now()
 	var due []*entry
-	for hash, e := range q.future {
-		if e.owner.parent == parent.Tip() && protocol.WithinClockLimit(e.activation, now) {
+	for _, e := range q.future {
+		if !e.claimed && e.owner.parent == parent.Tip() && protocol.WithinClockLimit(e.activation, now) {
 			due = append(due, e)
-			delete(q.future, hash)
-			q.used -= uint64(len(e.raw))
+			e.claimed = true
 		}
 	}
 	q.mu.Unlock()
 	out := make([]Result, 0, len(due))
 	for _, e := range due {
-		out = append(out, q.Submit(parent, e.raw))
+		r := q.Submit(parent, e.raw)
+		q.mu.Lock()
+		if q.future[e.hash] == e {
+			e.claimed = false
+			if r.Status == Invalid || (r.Status == Duplicate && (q.ready[e.owner] != nil || q.delivered[e.hash] == e.owner.parent)) {
+				delete(q.future, e.hash)
+				q.used -= uint64(len(e.raw))
+			}
+		}
+		q.mu.Unlock()
+		out = append(out, r)
 	}
 	return out
 }
@@ -231,7 +262,7 @@ func (q *Pending) best(parent state.Hash, now uint64) *entry {
 		return nil
 	}
 	if k, ok := q.waits[best.hash]; ok {
-		if r := q.reserved[k]; r.live(now) && r.activation <= now {
+		if r := q.reserved[k]; r.live(q.elapsed()) && r.activation <= now {
 			return nil
 		}
 		return best
@@ -239,7 +270,7 @@ func (q *Pending) best(parent state.Hash, now uint64) *entry {
 	var first producer
 	var order uint64
 	for k, r := range q.reserved {
-		if k.parent == parent && r.order < best.order && r.activation <= now && r.live(now) && r.work.Cmp(best.work) == 0 && (order == 0 || r.order < order) {
+		if k.parent == parent && r.order < best.order && r.activation <= now && r.live(q.elapsed()) && r.work.Cmp(best.work) == 0 && (order == 0 || r.order < order) {
 			first, order = k, r.order
 		}
 	}
@@ -258,6 +289,11 @@ func (q *Pending) Take(parent *state.View) (Result, []byte, bool) {
 	}
 	q.mu.Lock()
 	e := q.best(parent.Tip(), q.now())
+	if e != nil && !e.claimed {
+		e.claimed = true
+	} else {
+		e = nil
+	}
 	q.mu.Unlock()
 	if e == nil {
 		return Result{}, nil, false
@@ -266,19 +302,39 @@ func (q *Pending) Take(parent *state.View) (Result, []byte, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.best(parent.Tip(), q.now()) != e || r.Status != Valid {
+		e.claimed = false
 		return r, nil, false
 	}
-	q.delivered[e.hash] = e.owner.parent
-	delete(q.ready, e.owner)
-	delete(q.waits, e.hash)
-	q.used -= uint64(len(e.raw))
 	return r, e.raw, true
 }
 
-// Retire releases a parent's local queue after its alternatives have been handed off.
-func (q *Pending) Retire(parent state.Hash) {
+func (q *Pending) Confirm(id state.Hash) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	for _, e := range q.ready {
+		if e.hash != id || !e.claimed {
+			continue
+		}
+		q.delivered[e.hash] = e.owner.parent
+		delete(q.ready, e.owner)
+		delete(q.waits, e.hash)
+		q.used -= uint64(len(e.raw))
+		return
+	}
+}
+
+// Retire releases a parent's local queue after its alternatives have been handed off.
+func (q *Pending) Retire(parent state.Hash) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.hasParent(parent) {
+		return false
+	}
+	for k := range q.spent {
+		if k.parent == parent {
+			delete(q.spent, k)
+		}
+	}
 	for hash, p := range q.delivered {
 		if p == parent {
 			delete(q.delivered, hash)
@@ -290,26 +346,26 @@ func (q *Pending) Retire(parent state.Hash) {
 			delete(q.waits, r.hash)
 		}
 	}
-	for k, e := range q.ready {
-		if k.parent == parent {
-			delete(q.ready, k)
-			delete(q.waits, e.hash)
-			q.used -= uint64(len(e.raw))
-		}
-	}
-	for hash, e := range q.future {
-		if e.owner.parent == parent {
-			delete(q.future, hash)
-			q.used -= uint64(len(e.raw))
-		}
-	}
+	return true
 }
 
 // Release lets a candidate be retried after a failed storage commit.
-func (q *Pending) Release(id state.Hash) { q.mu.Lock(); defer q.mu.Unlock(); delete(q.delivered, id) }
+func (q *Pending) Release(id state.Hash) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, e := range q.ready {
+		if e.hash == id {
+			e.claimed = false
+		}
+	}
+}
 func (q *Pending) HasParent(id state.Hash) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.hasParent(id)
+}
+
+func (q *Pending) hasParent(id state.Hash) bool {
 	for k := range q.ready {
 		if k.parent == id {
 			return true

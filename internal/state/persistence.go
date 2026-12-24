@@ -84,7 +84,7 @@ func (v *View) loadMetadata(data []byte) error {
 	return v.totals.check()
 }
 
-// Restore is for local, previously validated records, never network snapshots.
+// Restore reads the confirmed local generation of previously validated records.
 func Restore(cfg protocol.NetworkConfig, meta []byte, header func(uint64) (block.Header, error), scan func(func(Record) error) error) (*View, error) {
 	v := &View{config: cfg, headers: memory.New[*headerRecord](), records: memory.New[Amount]()}
 	if err := v.loadMetadata(meta); err != nil {

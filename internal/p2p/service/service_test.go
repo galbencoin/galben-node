@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"sync/atomic"
@@ -40,6 +41,7 @@ func node(t *testing.T, g *block.Block, now *atomic.Uint64) *Service {
 	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_P2P_PORT": fmt.Sprint(port)}))
 	cfg := must(protocol.NewTestNetwork(block.ChainID{1}, g.Hash))
 	cfg.Consensus.BaseDifficulty = 2
+	c.P2P.MaxPendingHeaders = 3
 	s, e := Open(context.Background(), c, cfg, must(g.MarshalBinary()), now.Load)
 	if e != nil {
 		t.Fatal(e)
@@ -178,5 +180,105 @@ func TestDeepNetworkFork(t *testing.T) {
 	waitFor(t, "deep fork", func() bool { return b.Ledger.View().Tip() == tip })
 	if must(b.Ledger.ActiveHash(0)) != g.Hash {
 		t.Fatal("genesis changed")
+	}
+}
+
+func TestExplicitRelayRetry(t *testing.T) {
+	k := must(identity.GenerateKey())
+	chain := block.ChainID{1}
+	g := must(genesis.CreateGenesisBlock(chain, 0, k))
+	var now atomic.Uint64
+	s := node(t, g, &now)
+	ctx := g.Header.Context(chain)
+	wd := must(transaction.NewGenesisWithdrawal(0, 20, must(ctx.Hash(g.Body[0])), transaction.Recipient{RecipientAddress: identity.Address{5}, Amount: must(monetary.ParseGLB("1"))}))
+	failed := errors.New("publisher offline")
+	calls := 0
+	publish := func(raw []byte) error {
+		calls++
+		if calls == 1 {
+			return failed
+		}
+		return nil
+	}
+	if !errors.Is(s.broadcast(wd, publish), failed) {
+		t.Fatal("hidden failure")
+	}
+	if ok, err := s.admit(must(transaction.Marshal(wd)), nil); ok || err != nil {
+		t.Fatal("remote duplicate")
+	}
+	if err := s.broadcast(wd, publish); err != nil || calls != 2 {
+		t.Fatal(err, calls)
+	}
+}
+
+func TestConcurrentPartialPages(t *testing.T) {
+	raw := must(transaction.Marshal(must(transaction.NewGenesisWithdrawal(0, 20, p2p.ID{1}, transaction.Recipient{RecipientAddress: identity.Address{3}, Amount: must(monetary.ParseGLB("1"))}))))
+	const count = 4 * p2p.MaxRequestedTransactions
+	parts := make([][]byte, count)
+	c := &compact.Candidate{Parts: make([][]byte, count)}
+	for i := range parts {
+		parts[i] = raw
+		c.Missing = append(c.Missing, compact.Entry{Index: uint32(i), ID: p2p.ShortID(raw)})
+	}
+	var outstanding, requests atomic.Int32
+	request := func(ctx context.Context, id peer.ID, k byte, b []byte) ([]byte, func(), error) {
+		requests.Add(1)
+		if n := binary.BigEndian.Uint32(b[64:]); n == p2p.MaxRequestedTransactions {
+			b = b[:68+12*int(n/2)]
+			binary.BigEndian.PutUint32(b[64:], n/2)
+		}
+		page, err := compact.Respond(b, parts)
+		if err != nil {
+			return nil, nil, err
+		}
+		outstanding.Add(1)
+		return page, func() { clear(page); outstanding.Add(-1) }, nil
+	}
+	peers := []peer.ID{"test"}
+	if !fillPages(context.Background(), c, c.Missing, peers, request, func(peer.ID, int) { t.Error("unexpected fault") }) || outstanding.Load() != 0 || requests.Load() != 8 {
+		t.Fatal(requests.Load(), outstanding.Load())
+	}
+	for _, part := range c.Parts {
+		if !bytes.Equal(part, raw) {
+			t.Fatal("retained released page")
+		}
+	}
+	clear(c.Parts)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if fillPages(ctx, c, c.Missing, peers, request, func(peer.ID, int) { t.Error("unexpected fault") }) || outstanding.Load() != 0 {
+		t.Fatal("cancel")
+	}
+	if fillPages(context.Background(), c, []compact.Entry{c.Missing[0], c.Missing[0]}, peers, request, func(peer.ID, int) { t.Error("unexpected fault") }) {
+		t.Fatal("duplicate positions")
+	}
+}
+
+func TestPendingDoesNotSuppressStatus(t *testing.T) {
+	key := must(identity.GenerateKey())
+	g := must(genesis.CreateGenesisBlock(block.ChainID{1}, 0, key))
+	var now, other atomic.Uint64
+	a, b := node(t, g, &now), node(t, g, &now)
+	source := node(t, g, &other)
+	mine(t, source, key)
+	other.Store(300)
+	if err := source.Ledger.Process(); err != nil {
+		t.Fatal(err)
+	}
+	child := mine(t, source, key)
+	if r := a.Ledger.Submit(child); r.Status != validation.MissingContext {
+		t.Fatal(r)
+	}
+	connect(t, b, a, false)
+	waitFor(t, "connected", func() bool { return a.allowed(b.host.ID()) && b.allowed(a.host.ID()) })
+	waitFor(t, "missing parent", func() bool { return a.MaintenanceError() != nil })
+	raw := mine(t, a, must(identity.GenerateKey()))
+	now.Store(300)
+	waitFor(t, "status while parent missing", func() bool { return b.Ledger.View().Tip() == p2p.Hash(raw[:64]) })
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if used, duplicate := a.host.Memory.Stats(); used != 0 || duplicate != 0 {
+		t.Fatal(used, duplicate)
 	}
 }

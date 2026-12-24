@@ -31,7 +31,6 @@ type Config struct {
 	DataDir                                          string
 	PruneGiB, MempoolMiB, DBCacheMiB, MinFreeDiskGiB uint64
 	TxIndex, AddressIndex                            bool
-	SnapshotInterval, SnapshotCount                  uint64
 	MiningRefresh                                    time.Duration
 	Validation                                       validation.Limits
 }
@@ -105,8 +104,6 @@ func Load(overrides map[string]string) (Config, error) {
 	c.MinFreeDiskGiB = num("MIN_FREE_DISK_GIB", 2)
 	c.TxIndex = flag("TX_INDEX")
 	c.AddressIndex = flag("ADDRESS_INDEX")
-	c.SnapshotInterval = num("SNAPSHOT_INTERVAL", 0)
-	c.SnapshotCount = num("SNAPSHOT_COUNT", 2)
 	sec := num("MINING_REFRESH_SECONDS", 10)
 	if sec > math.MaxInt64/uint64(time.Second) {
 		return c, fmt.Errorf("mining interval overflow")
@@ -150,7 +147,7 @@ func (c Config) Validate() error {
 	if c.PruneGiB != 0 && c.PruneGiB < MinimumPruneGiB {
 		return fmt.Errorf("GALBEN_PRUNE_GIB must be 0 or at least %d", MinimumPruneGiB)
 	}
-	if c.DataDir == "" || c.MinFreeDiskGiB > math.MaxInt64/GiB || c.PruneGiB > math.MaxInt64/GiB || c.MempoolMiB == 0 || c.MempoolMiB > math.MaxInt64/MiB || c.DBCacheMiB == 0 || c.DBCacheMiB > math.MaxInt64/MiB || c.MiningRefresh <= 0 || (c.SnapshotInterval != 0 && c.SnapshotCount == 0) {
+	if c.DataDir == "" || c.MinFreeDiskGiB > math.MaxInt64/GiB || c.PruneGiB > math.MaxInt64/GiB || c.MempoolMiB == 0 || c.MempoolMiB > math.MaxInt64/MiB || c.DBCacheMiB == 0 || c.DBCacheMiB > math.MaxInt64/MiB || c.MiningRefresh <= 0 {
 		return fmt.Errorf("invalid local resource settings")
 	}
 	_, err := validation.New(c.Validation)

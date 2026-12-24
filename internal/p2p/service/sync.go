@@ -2,11 +2,14 @@ package service
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"galben.org/node/internal/block"
+	"galben.org/node/internal/ledger"
 	"galben.org/node/internal/p2p"
 	chainsync "galben.org/node/internal/p2p/sync"
+	"galben.org/node/internal/storage/disk"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
@@ -26,39 +29,73 @@ func (s *Service) synchronize() {
 		if visited[r.status.Tip] || s.Ledger.View().Tip() == r.status.Tip {
 			continue
 		}
-		if _, e := s.Ledger.Record(r.status.Tip); e == nil {
-			continue
-		}
-		if s.follow(r, list) {
+		s.mu.Lock()
+		s.progress = Progress{Target: r.status.Tip, TargetHeight: r.status.Height, Dependency: r.status.Tip}
+		s.mu.Unlock()
+		err := s.Ledger.Compare(r.status.Tip)
+		if err == nil || errors.Is(err, disk.ErrMissing) && s.follow(r, list) {
 			visited[r.status.Tip] = true
 		} else {
+			unresolved[r.status.Tip] = true
 			s.mu.Lock()
-			current, ok := s.peers[r.id]
-			if ok && current.status.Tip == r.status.Tip {
-				current.stalled++
-				s.peers[r.id] = current
-				unresolved[r.status.Tip] = true
+			if s.progress.Err == nil {
+				s.progress.Err = err
 			}
 			s.mu.Unlock()
-			if current.stalled > s.cfg.MaxRequestRetries {
-				s.host.Network().ClosePeer(r.id)
+		}
+	}
+	base := s.Ledger.View()
+	if s.Ledger.HasPendingActivation() {
+		s.set(SyncingBlocks)
+		return
+	}
+	for _, p := range s.ranked() {
+		if p.status.Tip == base.Tip() {
+			continue
+		}
+		if !visited[p.status.Tip] || s.Ledger.Compare(p.status.Tip) != nil {
+			s.set(SyncingHeaders)
+			if !unresolved[p.status.Tip] {
+				s.signal()
+			}
+			return
+		}
+	}
+	if s.Ledger.View() != base || s.Ledger.HasPendingActivation() {
+		s.set(SyncingHeaders)
+		s.signal()
+		return
+	}
+	s.mu.Lock()
+	if !s.closed && len(s.peers) > 0 {
+		s.phase = Synced
+		for _, p := range s.peers {
+			if p.status.Tip != base.Tip() && !visited[p.status.Tip] {
+				s.phase = SyncingHeaders
+				break
 			}
 		}
 	}
-	for tip := range unresolved {
-		if visited[tip] {
-			continue
-		}
-		s.set(SyncingHeaders)
-		return
+	synced := s.phase == Synced
+	if synced {
+		s.progress = Progress{ValidatedHeight: base.Height()}
 	}
-	s.set(Synced)
-	s.run(func() { s.syncPool(list) })
+	s.mu.Unlock()
+	if synced {
+		s.run(func() { s.syncPool(list) })
+	}
 }
 func (s *Service) follow(r remote, list []remote) bool {
+	cursor := s.Ledger.Branch()
 	var last p2p.Hash
 	var height uint64
 	for s.allowed(r.id) && s.ctx.Err() == nil {
+		s.mu.Lock()
+		current, ok := s.peers[r.id]
+		s.mu.Unlock()
+		if !ok || current.status.Tip != r.status.Tip {
+			return false
+		}
 		s.set(SyncingHeaders)
 		loc := chainsync.Locator(s.Ledger.View(), s.cfg.MaxPendingHeaders)
 		if last != (p2p.Hash{}) {
@@ -95,7 +132,7 @@ func (s *Service) follow(r remote, list []remote) bool {
 			return false
 		}
 		s.set(SyncingBlocks)
-		if !s.download(r, list, headers, hashes) {
+		if !s.download(cursor, r, list, headers, hashes) {
 			return false
 		}
 		last = hashes[len(hashes)-1]
@@ -109,11 +146,12 @@ func (s *Service) follow(r remote, list []remote) bool {
 	}
 	return false
 }
-func (s *Service) download(r remote, list []remote, headers []block.Header, hashes []p2p.Hash) bool {
+func (s *Service) download(cursor *ledger.Branch, r remote, list []remote, headers []block.Header, hashes []p2p.Hash) bool {
 	parallel := min(s.cfg.MaxConcurrentBlockDownloads, s.cfg.MaxSyncPeers, max(1, s.cfg.MemoryMiB/272))
 	for offset := 0; offset < len(hashes); {
 		n := min(parallel, len(hashes)-offset)
 		frames := make([]frame, n)
+		failures := make([]error, n)
 		var wg sync.WaitGroup
 		for j := range n {
 			i := offset + j
@@ -128,6 +166,7 @@ func (s *Service) download(r remote, list []remote, headers []block.Header, hash
 				sources = append([]peer.ID{r.id}, sources...)
 			}
 			if len(sources) == 0 {
+				failures[j] = ErrNoSource
 				continue
 			}
 			sources = sources[:min(len(sources), s.cfg.MaxSyncPeers)]
@@ -137,23 +176,45 @@ func (s *Service) download(r remote, list []remote, headers []block.Header, hash
 			go func() {
 				defer wg.Done()
 				if r.status.Height-h < 6 {
-					frames[j], _ = s.recent(s.ctx, id, sources)
+					frames[j], failures[j] = s.recent(s.ctx, id, sources)
 				} else {
-					frames[j], _ = s.full(s.ctx, id, sources)
+					frames[j], failures[j] = s.full(s.ctx, id, sources)
 				}
 			}()
 		}
 		wg.Wait()
 		ok := true
-		for _, f := range frames {
-			if f.raw == nil {
-				ok = false
+		for i, f := range frames {
+			frames[i] = frame{}
+			if !ok {
+				if f.release != nil {
+					f.release()
+				}
 				continue
 			}
-			if ok && s.Ledger.Adopt([][]byte{f.raw}) != nil {
-				ok = false
+			id := hashes[offset+i]
+			s.mu.Lock()
+			s.progress.Dependency = id
+			s.mu.Unlock()
+			err := failures[i]
+			if err == nil {
+				err = s.ctx.Err()
 			}
-			f.release()
+			if err == nil {
+				err = cursor.Adopt([][]byte{f.raw})
+			}
+			s.mu.Lock()
+			if err != nil {
+				ok = false
+				s.progress.Err = err
+			} else {
+				s.progress.ValidatedHeight = headers[offset+i].Height
+				s.progress.Dependency = p2p.Hash{}
+			}
+			s.mu.Unlock()
+			if f.release != nil {
+				f.release()
+			}
 		}
 		if !ok {
 			return false
@@ -163,12 +224,18 @@ func (s *Service) download(r remote, list []remote, headers []block.Header, hash
 	return true
 }
 
-// Walk backward by hash. Keep only identifiers, then validate in forward order.
-// The configured genesis is the only acceptable height-zero anchor.
+// Retain a bounded window of parents. Long gaps use normal header sync.
 func (s *Service) recoverParents(ctx context.Context, src peer.ID, h block.Header) bool {
 	ids := s.sources(src)
-	var path []p2p.Hash
-	defer func() { s.host.Memory.Release(64 * len(path)) }()
+	cursor := s.Ledger.Branch()
+	var path []frame
+	defer func() {
+		for _, f := range path {
+			if f.release != nil {
+				f.release()
+			}
+		}
+	}()
 	for {
 		if h.Height == 0 || ctx.Err() != nil {
 			return false
@@ -183,29 +250,30 @@ func (s *Service) recoverParents(ctx context.Context, src peer.ID, h block.Heade
 			}
 			break
 		}
-		if h.Height == 1 || !s.host.Memory.Take(64) {
+		if h.Height == 1 || len(path) >= min(128, s.cfg.MaxPendingHeaders) {
 			return false
 		}
-		path = append(path, id)
+
 		f, e := s.recent(ctx, id, ids)
 		if e != nil {
 			return false
 		}
 		var parent block.Header
 		e = parent.UnmarshalBinary(f.raw[64 : 64+block.HeaderSize])
-		f.release()
+		path = append(path, f)
 		if e != nil || parent.Height != h.Height-1 {
 			return false
 		}
 		h = parent
 	}
 	for i := len(path) - 1; i >= 0; i-- {
-		f, e := s.full(ctx, path[i], ids)
-		if e != nil {
+		if ctx.Err() != nil {
 			return false
 		}
-		e = s.Ledger.Adopt([][]byte{f.raw})
+		f := path[i]
+		e := cursor.Adopt([][]byte{f.raw})
 		f.release()
+		path[i] = frame{}
 		if e != nil {
 			return false
 		}

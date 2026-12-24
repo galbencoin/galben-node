@@ -16,21 +16,14 @@ func (p *Pool) Raw(id state.ID) []byte {
 	return nil
 }
 
-// Rebuild once per revision. A nil entry records a collision.
+// Pagination is independent of compact block matching.
 func (p *Pool) index() {
-	if p.short != nil && p.revision == p.indexRevision {
+	if p.pageIDs != nil && p.revision == p.indexRevision {
 		return
 	}
-	p.short = make(map[p2p.Short]*entry, len(p.entries))
-	p.pageIDs = make([]state.ID, 0, len(p.entries))
-	for id, e := range p.entries {
+	p.pageIDs = p.pageIDs[:0]
+	for id := range p.entries {
 		p.pageIDs = append(p.pageIDs, id)
-		k := p2p.ShortID(e.raw)
-		if _, ok := p.short[k]; ok {
-			p.short[k] = nil
-		} else {
-			p.short[k] = e
-		}
 	}
 	sort.Slice(p.pageIDs, func(i, j int) bool { return bytes.Compare(p.pageIDs[i][:], p.pageIDs[j][:]) < 0 })
 	p.indexRevision = p.revision
@@ -43,11 +36,22 @@ func (p *Pool) Page(cursor []byte) []state.ID {
 	return append([]state.ID(nil), p.pageIDs[i:min(i+p2p.MaxMempoolIDsPerMessage, len(p.pageIDs))]...)
 }
 func (p *Pool) Match(k p2p.Short) []byte {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.index()
-	if e := p.short[k]; e != nil {
-		return bytes.Clone(e.raw)
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if bucket := p.short[k]; len(bucket) == 1 {
+		return bytes.Clone(bucket[0].raw)
 	}
 	return nil
+}
+
+func (p *Pool) MatchBatch(keys []p2p.Short) [][]byte {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	out := make([][]byte, len(keys))
+	for i, k := range keys {
+		if bucket := p.short[k]; len(bucket) == 1 {
+			out[i] = bytes.Clone(bucket[0].raw)
+		}
+	}
+	return out
 }

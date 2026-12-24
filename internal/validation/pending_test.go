@@ -2,6 +2,7 @@ package validation
 
 import (
 	"testing"
+	"time"
 
 	"galben.org/node/internal/identity"
 	"galben.org/node/internal/state"
@@ -17,6 +18,7 @@ func TestPendingAndReservation(t *testing.T) {
 	second := other.candidate(p)
 	now := uint64(290)
 	q := f.v.NewPending(func() uint64 { return now })
+	q.elapsed = func() uint64 { return now * uint64(time.Second) }
 	if !q.Reserve(first.Header, first.Hash) || q.Reserve(first.Header, first.Hash) {
 		t.Fatal("renewed reservation")
 	}
@@ -42,10 +44,12 @@ func TestPendingAndReservation(t *testing.T) {
 	if !ok || r.View().Tip() != first.Hash {
 		t.Fatal("lost order")
 	}
+	q.Confirm(first.Hash)
 	r, _, ok = q.Take(p)
 	if !ok || r.View().Tip() != second.Hash {
 		t.Fatal("lost alternative")
 	}
+	q.Confirm(second.Hash)
 	if n, m, b := q.Stats(); n+m != 0 || b != 0 {
 		t.Fatal(n, m, b)
 	}
@@ -128,13 +132,135 @@ func TestArrivalBeforePrecheck(t *testing.T) {
 	b := f.candidate(f.initial)
 	now := uint64(270)
 	q := f.v.NewPending(func() uint64 { return now })
+	q.elapsed = func() uint64 { return now * uint64(time.Second) }
 	a := q.Arrival()
 	now = 275
 	if !q.ReserveArrival(b.Header, b.Hash, a) {
 		t.Fatal("missing reservation")
 	}
 	r := q.reserved[owner(&b.Header)]
-	if !r.live(299) || r.live(300) {
+	if !r.live(299*uint64(time.Second)) || r.live(300*uint64(time.Second)) {
 		t.Fatal("precheck extended reservation")
+	}
+}
+
+func TestExpiredReservationCapacity(t *testing.T) {
+	f := setup()
+	b := f.candidate(f.initial)
+	q := f.v.NewPending(nil)
+	var elapsed uint64
+	q.elapsed = func() uint64 { return elapsed }
+	h := b.Header
+	for i := range 128 {
+		h.PublicKey[0] = byte(i)
+		if !q.Reserve(h, b.Hash) {
+			t.Fatal(i)
+		}
+	}
+	elapsed = uint64(30 * time.Second)
+	if q.Reserve(h, b.Hash) {
+		t.Fatal("renewed priority")
+	}
+	h.PublicKey[0] = 128
+	if !q.Reserve(h, b.Hash) || len(q.reserved) != 1 {
+		t.Fatal("capacity")
+	}
+}
+
+func TestSingleWaitAndClaim(t *testing.T) {
+	f := setup()
+	p := f.initial
+	b := f.candidate(p)
+	now := uint64(300)
+	var elapsed uint64
+	q := f.v.NewPending(func() uint64 { return now })
+	q.elapsed = func() uint64 { return elapsed }
+	h := b.Header
+	h.PublicKey[0] ^= 1
+	if !q.Reserve(h, state.Hash{1}) {
+		t.Fatal("first")
+	}
+	elapsed = uint64(10 * time.Second)
+	h.PublicKey[0] ^= 2
+	if !q.Reserve(h, state.Hash{2}) {
+		t.Fatal("second")
+	}
+	if r := q.Submit(p, must(b.MarshalBinary())); r.Status != Valid {
+		t.Fatal(r)
+	}
+	if _, _, ok := q.Take(p); ok {
+		t.Fatal("no wait")
+	}
+	now = 1000
+	elapsed = uint64(30 * time.Second)
+	if _, _, ok := q.Take(p); !ok {
+		t.Fatal("extended wait")
+	}
+	if _, _, ok := q.Take(p); ok {
+		t.Fatal("duplicate claim")
+	}
+	q.Release(b.Hash)
+	if _, _, ok := q.Take(p); !ok {
+		t.Fatal("lost retry")
+	}
+	q.Confirm(b.Hash)
+	if q.HasParent(p.Tip()) {
+		t.Fatal("claim retained")
+	}
+}
+
+func TestFuturePromotionAtCapacity(t *testing.T) {
+	f := setup()
+	p := f.initial
+	a := f.candidate(p)
+	f.key = must(identity.GenerateKey())
+	b := f.candidate(p)
+	limits := DefaultLimits()
+	limits.MaxPendingBlocks = 1
+	q := must(New(limits)).NewPending(func() uint64 { return 300 })
+	if q.Submit(p, must(a.MarshalBinary())).Status != Valid {
+		t.Fatal("first")
+	}
+	if q.DeferContext(must(b.MarshalBinary())).Status != MissingContext {
+		t.Fatal("future")
+	}
+	_, _, before := q.Stats()
+	if result := q.RetryFuture(p); len(result) != 1 || result[0].Status != ResourceLimit {
+		t.Fatal(result)
+	}
+	if n, m, used := q.Stats(); n != 1 || m != 1 || used != before {
+		t.Fatal(n, m, used)
+	}
+	if _, _, ok := q.Take(p); !ok {
+		t.Fatal("take")
+	}
+	q.Confirm(a.Hash)
+	if result := q.RetryFuture(p); len(result) != 1 || result[0].Status != Valid {
+		t.Fatal(result)
+	}
+}
+
+func TestPrioritySurvivesActivationDelay(t *testing.T) {
+	f := setup()
+	p := f.initial
+	a := f.candidate(p)
+	f.key = must(identity.GenerateKey())
+	b := f.candidate(p)
+	now := uint64(270)
+	var elapsed uint64
+	q := f.v.NewPending(func() uint64 { return now })
+	q.elapsed = func() uint64 { return elapsed }
+	if !q.Reserve(a.Header, a.Hash) {
+		t.Fatal("reserve")
+	}
+	for _, raw := range [][]byte{must(b.MarshalBinary()), must(a.MarshalBinary())} {
+		if r := q.Submit(p, raw); r.Status != PendingActivation {
+			t.Fatal(r)
+		}
+	}
+	elapsed = uint64(time.Minute)
+	now = 300
+	if r, _, ok := q.Take(p); !ok || r.View().Tip() != a.Hash {
+		t.Fatal("priority lost")
 	}
 }

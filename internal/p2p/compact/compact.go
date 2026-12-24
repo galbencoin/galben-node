@@ -172,7 +172,10 @@ func (c *Candidate) Assemble(chain [32]byte) ([]byte, error) {
 	}
 	raw := make([]byte, 0, size)
 	raw = append(raw, c.Block.Hash[:]...)
-	h, _ := c.Block.Header.MarshalBinary()
+	h, err := c.Block.Header.MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
 	raw = append(raw, h...)
 	for _, p := range c.Parts {
 		raw = append(raw, p...)

@@ -1,6 +1,7 @@
 package mining
 
 import (
+	"bytes"
 	"math/big"
 	"sort"
 
@@ -49,6 +50,11 @@ func describe(tx transaction.Transaction) payment {
 
 func selectBody(v *state.View, entries []transaction.Transaction, stakes block.Body, ts uint64) block.Body {
 	slots := block.MaxTransactionsPerBlock - block.RewardPaymentCount - len(stakes)
+	return selectSlots(v, entries, stakes, ts, slots)
+}
+
+func selectSlots(v *state.View, entries []transaction.Transaction, stakes block.Body, ts uint64, slots int) block.Body {
+	const maxPasses = 16
 	transfers := make([]payment, 0, min(slots, len(entries)))
 	var withdrawals []payment
 	reserves := map[state.ID]*big.Int{}
@@ -71,13 +77,39 @@ func selectBody(v *state.View, entries []transaction.Transaction, stakes block.B
 			}
 			left.Sub(left, w.Amount.Units())
 			withdrawals = append(withdrawals, describe(tx))
-		} else if len(transfers) < slots {
+		} else if len(transfers) < maxPasses*slots {
 			transfers = append(transfers, describe(tx))
 		}
 	}
 	reserved := min(slots, block.MaxTransactionsPerBlock*config.GenesisWithdrawalReservedPercent/100, len(withdrawals))
-	transfers = transfers[:min(len(transfers), slots-reserved)]
-	selected := append(transfers, withdrawals[:min(len(withdrawals), slots-len(transfers))]...)
+	selected := make([]payment, 0, min(slots, len(entries)))
+	selected = append(selected, withdrawals[:reserved]...)
+	withdrawals = withdrawals[reserved:]
+	var rejected []payment
+	// Each pass consumes new candidates. Retry displaced payments once
+	// with the credits supplied by later transfers and withdrawals.
+	for pass := 0; pass < maxPasses && len(selected) < slots; pass++ {
+		n := min(len(transfers), slots-len(selected))
+		selected = append(selected, transfers[:n]...)
+		transfers = transfers[n:]
+		w := min(len(withdrawals), slots-len(selected))
+		selected = append(selected, withdrawals[:w]...)
+		withdrawals = withdrawals[w:]
+		if n+w == 0 && pass > 0 {
+			break
+		}
+		selected = settle(v, stakes, selected, &rejected)
+	}
+	if len(selected) < slots && len(rejected) > 0 {
+		selected = append(selected, rejected[:min(slots-len(selected), len(rejected))]...)
+		selected = settle(v, stakes, selected, nil)
+	}
+	// Preserve the template order of transfers followed by withdrawals.
+	sort.SliceStable(selected, func(i, j int) bool { return !selected[i].withdrawal && selected[j].withdrawal })
+	return ordered(stakes, selected)
+}
+
+func settle(v *state.View, stakes block.Body, selected []payment, rejected *[]payment) []payment {
 	// Net credits before discarding unfunded spends. Removing a spend can
 	// invalidate downstream recipients, including members of a payment cycle.
 	funds := map[state.Address]*big.Int{}
@@ -114,6 +146,7 @@ func selectBody(v *state.View, entries []transaction.Transaction, stakes block.B
 			deficits = append(deficits, a)
 		}
 	}
+	sort.Slice(deficits, func(i, j int) bool { return bytes.Compare(deficits[i][:], deficits[j][:]) < 0 })
 	for len(deficits) > 0 {
 		a := deficits[0]
 		deficits = deficits[1:]
@@ -122,6 +155,9 @@ func selectBody(v *state.View, entries []transaction.Transaction, stakes block.B
 			last := len(out[a]) - 1
 			p := &selected[out[a][last]]
 			out[a] = out[a][:last]
+			if rejected != nil {
+				*rejected = append(*rejected, *p)
+			}
 			p.tx = nil
 			n.Add(n, p.fee.Units())
 			for _, r := range p.recipients {
@@ -134,9 +170,20 @@ func selectBody(v *state.View, entries []transaction.Transaction, stakes block.B
 			}
 		}
 	}
+	kept := selected[:0]
+	for _, p := range selected {
+		if p.tx != nil {
+			kept = append(kept, p)
+		}
+	}
+	return kept
+}
+
+func ordered(stakes block.Body, selected []payment) block.Body {
 	// Reorder only the positions sharing a replay history.
 	positions := map[stream][]int{}
-	result := stakes
+	result := make(block.Body, len(stakes), len(stakes)+len(selected))
+	copy(result, stakes)
 	for _, p := range selected {
 		if p.tx != nil {
 			positions[p.stream] = append(positions[p.stream], len(result))

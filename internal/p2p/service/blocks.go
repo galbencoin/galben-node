@@ -1,7 +1,9 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -15,6 +17,8 @@ import (
 	"galben.org/node/internal/validation"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
+
+var ErrNoSource = errors.New("no connected block source")
 
 type frame struct {
 	raw     []byte
@@ -34,19 +38,22 @@ func (s *Service) sources(first peer.ID) []peer.ID {
 	return ids
 }
 
-// fetch is also called under ledger locks. Never query the ledger from here.
-func (s *Service) fetch(id p2p.Hash) ([]byte, error) {
+// The ledger holds the permit until validation or reinsertion finishes.
+func (s *Service) fetch(id p2p.Hash) ([]byte, func(), error) {
 	f, e := s.full(s.ctx, id, s.sources(""))
 	if e != nil {
-		return nil, e
+		return nil, nil, e
 	}
-	f.release()
-	return f.raw, nil
+	return f.raw, f.release, nil
 }
 func (s *Service) full(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame, error) {
-	if len(ids) == 0 {
-		return frame{}, p2p.ErrBusy
+	if ctx.Err() != nil {
+		return frame{}, ctx.Err()
 	}
+	if len(ids) == 0 {
+		return frame{}, ErrNoSource
+	}
+	var last error
 	for i := 0; i <= s.cfg.MaxRequestRetries && ctx.Err() == nil; i++ {
 		src := ids[i%len(ids)]
 		select {
@@ -57,6 +64,7 @@ func (s *Service) full(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame, 
 		raw, free, e := s.host.Request(ctx, src, p2p.MessageGetBlock, id[:])
 		<-s.downloads
 		if e != nil {
+			last = e
 			continue
 		}
 		var b block.Block
@@ -64,17 +72,30 @@ func (s *Service) full(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame, 
 			return frame{raw, free}, nil
 		}
 		free()
+		last = p2p.ErrInvalid
 		s.host.Fault(src, 50)
 	}
-	return frame{}, p2p.ErrInvalid
+	if ctx.Err() != nil {
+		return frame{}, ctx.Err()
+	}
+	return frame{}, last
 }
 func (s *Service) precheck(b *block.Block) bool {
 	h := &b.Header
 	return (h.Height != 1 || h.PreviousBlockHash == s.net.GenesisBlockHash) && b.CheckPreliminaryPoW(s.net.Consensus) == nil && identity.Verify(h.PublicKey, append(s.net.ChainID[:], b.Hash[:]...), identity.BlockContext, b.Signature) == nil
 }
 func (s *Service) fill(ctx context.Context, c *compact.Candidate, list []compact.Entry, ids []peer.ID) bool {
+	return fillPages(ctx, c, list, ids, s.host.Request, s.host.Fault)
+}
+
+func fillPages(ctx context.Context, c *compact.Candidate, list []compact.Entry, ids []peer.ID, request func(context.Context, peer.ID, byte, []byte) ([]byte, func(), error), fault func(peer.ID, int)) bool {
 	if len(ids) == 0 {
 		return false
+	}
+	for i, entry := range list {
+		if int(entry.Index) >= len(c.Parts) || i > 0 && list[i-1].Index >= entry.Index {
+			return false
+		}
 	}
 	ids = ids[:min(4, len(ids))]
 	var wg sync.WaitGroup
@@ -85,27 +106,32 @@ func (s *Service) fill(ctx context.Context, c *compact.Candidate, list []compact
 		list = list[len(batch):]
 		start := page
 		page++
-		slots <- struct{}{}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return false
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer func() { <-slots }()
 			for i := 0; i < 3 && len(batch) > 0 && ctx.Err() == nil; i++ {
 				id := ids[(start+i)%len(ids)]
-				raw, free, e := s.host.Request(ctx, id, p2p.MessageGetBlockTxs, compact.Request(c.Block.Hash, batch))
+				raw, free, e := request(ctx, id, p2p.MessageGetBlockTxs, compact.Request(c.Block.Hash, batch))
 				if e != nil {
 					continue
 				}
 				data, e := compact.ParseResponse(raw, c.Block.Hash, batch)
 				if e != nil {
 					free()
-					s.host.Fault(id, 30)
+					fault(id, 30)
 					continue
 				}
 				var left []compact.Entry
 				for _, entry := range batch {
 					if b, ok := data[entry.Index]; ok {
-						c.Parts[entry.Index] = b
+						c.Parts[entry.Index] = bytes.Clone(b)
 					} else {
 						left = append(left, entry)
 					}
@@ -117,7 +143,7 @@ func (s *Service) fill(ctx context.Context, c *compact.Candidate, list []compact
 	}
 	wg.Wait()
 	for _, e := range c.Missing {
-		if c.Parts[e.Index] == nil {
+		if int(e.Index) >= len(c.Parts) || c.Parts[e.Index] == nil {
 			return false
 		}
 	}
@@ -133,10 +159,15 @@ func (s *Service) reconstruct(ctx context.Context, c *compact.Candidate, ids []p
 	// Reserve both the retained transaction bytes and the assembled frame.
 	const maxEntry = transaction.BatchTransferBaseSize + transaction.MaxRecipientsPerTransaction*transaction.RecipientSize
 	cost := 2 * min(block.MaxBlockSize, len(c.Parts)*(maxEntry+4)+block.FixedSize)
-	if s.host.Memory.Take(cost) {
+	if release := s.host.Memory.AcquireAssembly(cost); release != nil {
 		var missing []compact.Entry
-		for _, e := range c.Missing {
-			c.Parts[e.Index] = s.Ledger.Match(e.ID)
+		keys := make([]p2p.Short, len(c.Missing))
+		for i, e := range c.Missing {
+			keys[i] = e.ID
+		}
+		matches := s.Ledger.MatchBatch(keys)
+		for i, e := range c.Missing {
+			c.Parts[e.Index] = matches[i]
 			if c.Parts[e.Index] == nil {
 				missing = append(missing, e)
 			}
@@ -152,13 +183,13 @@ func (s *Service) reconstruct(ctx context.Context, c *compact.Candidate, ids []p
 				}
 			}
 			if e == nil {
-				return frame{raw, func() { s.host.Memory.Release(cost) }}, nil
+				return frame{raw, release}, nil
 			}
 		}
 		c.Parts = nil
-		s.host.Memory.Release(cost)
+		release()
 	}
-	return s.full(ctx, c.Block.Hash, ids)
+	return frame{}, p2p.ErrBusy
 }
 func (s *Service) recent(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame, error) {
 	if len(ids) > 0 && id != s.net.GenesisBlockHash {
@@ -166,8 +197,13 @@ func (s *Service) recent(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame
 		if e == nil {
 			c, e := compact.Decode(b)
 			if e == nil && c.Block.Hash == id && s.precheck(&c.Block) {
-				defer free()
-				return s.reconstruct(ctx, c, ids)
+				f, err := s.reconstruct(ctx, c, ids)
+				c.Parts = nil
+				free()
+				if err == nil {
+					return f, nil
+				}
+				return s.full(ctx, id, ids)
 			}
 			free()
 			s.host.Fault(ids[0], 30)
@@ -176,14 +212,17 @@ func (s *Service) recent(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame
 	return s.full(ctx, id, ids)
 }
 func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) bool {
-	if !s.host.Memory.Take(len(b)) {
+	release := s.host.Memory.Acquire(len(b))
+	if release == nil {
 		return false
 	}
-	defer s.host.Memory.Release(len(b))
+	defer release()
 	if k == p2p.MessageTx {
 		ok, _ := s.admit(b, nil)
 		return ok
 	}
+	ctx, cancel := context.WithTimeout(ctx, p2p.BlockReconstructionTimeout*time.Second)
+	defer cancel()
 	a := s.Ledger.Arrival()
 	c, e := compact.Decode(b)
 	if e != nil || !s.precheck(&c.Block) {
@@ -196,7 +235,8 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 		return false
 	}
 	s.mu.Unlock()
-	if _, e := s.Ledger.Record(id); e == nil {
+	if rec, e := s.Ledger.Record(id); e == nil && rec.Body.Length != 0 {
+		s.signal()
 		return false
 	}
 	parent, e := s.Ledger.Record(h.PreviousBlockHash)
@@ -215,13 +255,25 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 		return false
 	}
 	if timing != protocol.PendingValidation {
-		s.Ledger.ReserveArrival(h, id, a)
+		if s.Ledger.ReserveArrival(h, id, a) {
+			defer s.Ledger.Cancel(h, id)
+		}
 	}
-	f, e := s.reconstruct(ctx, c, s.sources(src))
+	sources := s.sources(src)
+	f, e := s.reconstruct(ctx, c, sources)
+	if e != nil && ctx.Err() == nil {
+		c.Parts = nil
+		f, e = s.full(ctx, id, sources)
+	}
 	if e != nil {
+		s.signal()
 		return false
 	}
 	defer f.release()
+	if ctx.Err() != nil {
+		s.signal()
+		return false
+	}
 	r := s.Ledger.Submit(f.raw)
 	if r.Status == validation.Invalid {
 		s.Ledger.Cancel(h, id)
@@ -248,10 +300,11 @@ func (s *Service) BroadcastBlock(id p2p.Hash) error {
 	if cost == 0 {
 		return p2p.ErrInvalid
 	}
-	if !s.host.Memory.Take(cost) {
+	release := s.host.Memory.Acquire(cost + p2p.MaxGossipPayloadSize)
+	if release == nil {
 		return p2p.ErrBusy
 	}
-	defer s.host.Memory.Release(cost)
+	defer release()
 	raw, e := s.Ledger.Frame(id)
 	if e != nil {
 		return e

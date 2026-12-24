@@ -23,3 +23,9 @@ func TestLocalOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyOptionsIgnored(t *testing.T) {
+	if _, err := Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_SNAPSHOT_INTERVAL": "obsolete", "GALBEN_SNAPSHOT_COUNT": "obsolete"}); err != nil {
+		t.Fatal(err)
+	}
+}

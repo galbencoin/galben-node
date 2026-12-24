@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/config"
@@ -55,7 +56,7 @@ func setup(t *testing.T) *fixture {
 	g := must(genesis.CreateGenesisBlock(id, 0, sk))
 	net := must(protocol.NewTestNetwork(id, g.Hash))
 	net.Consensus.BaseDifficulty = 2
-	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_TX_INDEX": "true", "GALBEN_ADDRESS_INDEX": "true", "GALBEN_SNAPSHOT_INTERVAL": "1"}))
+	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_TX_INDEX": "true", "GALBEN_ADDRESS_INDEX": "true"}))
 	ctx := g.Header.Context(id)
 	return &fixture{sk, net, must(g.MarshalBinary()), must(ctx.Hash(g.Body[0])), 0, c}
 }
@@ -158,8 +159,8 @@ func TestPoolMiningRestart(t *testing.T) {
 	}
 	l.maintain()
 	check(t, l.MaintenanceError())
-	if must(l.db.Checkpoint(1)).Tip() != l.View().Tip() {
-		t.Fatal("snapshot")
+	if _, err := os.Stat(filepath.Join(f.cfg.Directory(f.net.Mode), "snapshots")); !os.IsNotExist(err) {
+		t.Fatal(err)
 	}
 	if l.Add(f.withdraw(dest)).Status != validation.Valid {
 		t.Fatal("mempool")
@@ -246,6 +247,28 @@ func TestDeepForkAndRecovery(t *testing.T) {
 		t.Fatal("wrong recovery data", err)
 	}
 	supplied = frames[0]
+	entered, resume := make(chan struct{}), make(chan struct{})
+	l.SetFetcher(func(h state.Hash) ([]byte, func(), error) {
+		close(entered)
+		<-resume
+		return supplied, func() {}, nil
+	})
+	done := make(chan error, 1)
+	go func() { done <- l.Adopt(frames[1:2]) }()
+	<-entered
+	reader := make(chan *state.View, 1)
+	go func() { reader <- l.View() }()
+	select {
+	case view := <-reader:
+		if view != old {
+			t.Error("early publication")
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("blocked reader")
+	}
+	close(resume)
+	check(t, <-done)
+	l.SetFetcher(nil)
 	bad := bytes.Clone(frames[5])
 	bad[len(bad)-1] ^= 1
 	if err := l.Adopt(append(frames[1:5:5], bad)); err == nil || l.View() != old {
@@ -258,6 +281,9 @@ func TestDeepForkAndRecovery(t *testing.T) {
 	check(t, l.Adopt(frames[5:]))
 	if l.View().Tip() != remote.View().Tip() || l.View().Balance(dest) != amount("0") || len(must(l.Movements(dest))) != 0 {
 		t.Fatal("switch")
+	}
+	if stats := l.ReinsertionStats(); stats.Accepted != 1 {
+		t.Fatal(stats)
 	}
 	if txs := must(l.Transactions()); len(txs) != 1 || *txs[0].(*transaction.GenesisWithdrawal) != *wd {
 		t.Fatal("detached transaction")
@@ -388,5 +414,268 @@ func TestDeferredChild(t *testing.T) {
 	check(t, l.Process())
 	if l.View().Tip() != source.View().Tip() {
 		t.Fatal("deferred child not retried")
+	}
+}
+
+func TestDurableRecovery(t *testing.T) {
+	f := setup(t)
+	other := *f
+	other.cfg.DataDir = t.TempDir()
+	remote := other.open(t, nil)
+	one := other.mine(t, remote, f.key)
+	two := other.mine(t, remote, f.key)
+	f.now = 600
+	l := f.open(t, nil)
+	bad := bytes.Clone(two)
+	bad[len(bad)-1] ^= 1
+	if l.Adopt([][]byte{one, bad}) == nil {
+		t.Fatal("invalid suffix accepted")
+	}
+	check(t, l.Close())
+	dir := filepath.Join(f.cfg.Directory(f.net.Mode), "snapshots")
+	check(t, os.MkdirAll(dir, 0700))
+	name := filepath.Join(dir, "snapshot-00000000000000000001-old.dat")
+	check(t, os.WriteFile(name, []byte("legacy"), 0600))
+	l = f.open(t, nil)
+	if l.View().Height() != 0 || len(l.db.Pending()) != 0 {
+		t.Fatal("incomplete adoption published")
+	}
+	var b block.Block
+	check(t, b.UnmarshalBinary(one))
+	next := l.validator.ValidateBlock(l.View(), &b, f.now).View()
+	check(t, l.db.Save(&b, l.View(), next))
+	if len(l.db.Pending()) != 1 {
+		t.Fatal("missing intent for existing record")
+	}
+	check(t, l.Close())
+	f.now = 0
+	l = f.open(t, nil)
+	if !errors.Is(l.MaintenanceError(), ErrDeferred) || l.View().Height() != 0 || !l.HasPendingActivation() {
+		t.Fatal("clock rollback lost intent", l.MaintenanceError())
+	}
+	check(t, l.Close())
+	f.now = 600
+	for range 2 {
+		l = f.open(t, nil)
+		if l.View().Tip() != b.Hash || len(l.db.Pending()) != 0 {
+			t.Fatal("recovery")
+		}
+		check(t, l.View().Audit())
+		check(t, l.Close())
+	}
+	if string(must(os.ReadFile(name))) != "legacy" {
+		t.Fatal("changed legacy file")
+	}
+}
+
+func TestFetchOutsidePublication(t *testing.T) {
+	f := setup(t)
+	l := f.open(t, nil)
+	entered, resume := make(chan struct{}), make(chan struct{})
+	released := make(chan struct{})
+	l.SetFetcher(func(id state.Hash) ([]byte, func(), error) {
+		close(entered)
+		<-resume
+		return []byte{1}, func() { close(released) }, nil
+	})
+	done := make(chan error, 1)
+	go func() { _, err := l.replay(l.View(), state.Hash{1}, false); done <- err }()
+	<-entered
+	view := make(chan *state.View, 1)
+	go func() { view <- l.View() }()
+	select {
+	case <-view:
+	case <-time.After(2 * time.Second):
+		close(resume)
+		t.Fatal("blocked reader")
+	}
+	close(resume)
+	if !errors.Is(<-done, block.ErrHash) {
+		t.Fatal("wrong frame")
+	}
+	select {
+	case <-released:
+	default:
+		t.Fatal("permit retained")
+	}
+}
+
+func TestIndependentMaintenance(t *testing.T) {
+	l := setup(t).open(t, nil)
+	l.report("recovery", state.ErrContext)
+	l.report("detached", disk.ErrMissing)
+	l.report("recovery", nil)
+	if err := l.MaintenanceError(); errors.Is(err, state.ErrContext) || !errors.Is(err, disk.ErrMissing) {
+		t.Fatal(err)
+	}
+}
+
+func TestRetryFailedSave(t *testing.T) {
+	f := setup(t)
+	l := f.open(t, nil)
+	job := must(l.Build(f.key.PublicKey(), identity.Address{99}, nil))
+	raw, r := l.Complete(job, solve(job.Challenge(), true), f.key)
+	if r.Status != validation.PendingActivation {
+		t.Fatal(r)
+	}
+	f.now = 300
+	dir := filepath.Join(f.cfg.Directory(f.net.Mode), "blocks")
+	check(t, os.Rename(dir, dir+".paused"))
+	if l.Process() == nil || l.View().Height() != 0 {
+		t.Fatal("expected storage failure")
+	}
+	check(t, os.Rename(dir+".paused", dir))
+	check(t, l.Process())
+	if l.View().Tip() != state.Hash(raw[:64]) {
+		t.Fatal("lost frame")
+	}
+	if n, m, b := l.queue.Stats(); n+m != 0 || b != 0 {
+		t.Fatal(n, m, b)
+	}
+}
+
+func TestBranchProfiles(t *testing.T) {
+	f := setup(t)
+	depth := 8
+	if os.Getenv("GALBEN_LONG_TESTS") == "1" {
+		depth = 1000
+	}
+	history := func(key *identity.PrivateKey) [][]byte {
+		v := must(genesis.InitializeGenesisState(f.net, f.raw))
+		validator := must(validation.New(f.cfg.Validation))
+		pool := mempool.New(validator, v, 32*config.MiB)
+		if pool.Add(f.withdraw(identity.DeriveAddress(key.PublicKey())), 0).Status != validation.Valid {
+			t.Fatal("funding")
+		}
+		var frames [][]byte
+		for i := range depth {
+			now := uint64(i) * 300
+			var stakes []*transaction.StakeDeposit
+			if i >= 10 {
+				stake := must(transaction.NewStakeDeposit(key.PublicKey(), amount("5"), amount("0.00001")))
+				ctx := transaction.Context{ChainID: f.net.ChainID, PreviousBlockHash: v.Tip(), PublicKey: key.PublicKey()}
+				check(t, ctx.Sign(stake, key))
+				stakes = append(stakes, stake)
+			}
+			job := must(mining.Build(v, pool, key.PublicKey(), identity.Address{99}, stakes, now))
+			raw := must(job.Complete(solve(job.Challenge(), true), v, validator, key, now))
+			r := validator.ValidateBytes(v, raw, now+300)
+			if r.Status != validation.Valid {
+				t.Fatal(i, r)
+			}
+			v = r.View()
+			pool.Rebase(v, nil, now+300)
+			frames = append(frames, raw)
+		}
+		return frames
+	}
+	a, b := history(f.key), history(must(identity.GenerateKey()))
+	f.now = uint64(depth) * 300
+	var reference *state.View
+	for _, profile := range []struct {
+		name                    string
+		prune, cache, pool, mem uint64
+		workers, p2p            int
+		index                   bool
+	}{
+		{"limited", 5, 32, 32, 288, 1, 384, false}, {"limitedArchive", 0, 32, 32, 288, 1, 384, false}, {"reference", 0, 128, 256, 512, 2, 768, false}, {"large", 0, 512, 512, 1024, 4, 1536, true}, {"largePruned", 5, 512, 512, 1024, 4, 1536, true},
+	} {
+		t.Run(profile.name, func(t *testing.T) {
+			c := f.cfg
+			c.DataDir = t.TempDir()
+			c.PruneGiB, c.DBCacheMiB, c.MempoolMiB = profile.prune, profile.cache, profile.pool
+			c.TxIndex, c.AddressIndex = profile.index, profile.index
+			c.Validation.MaxPendingBlocksMemory = profile.mem * config.MiB
+			c.Validation.MaxConcurrentBlockValidations = profile.workers
+			if profile.workers == 1 {
+				c.Validation.MaxSignatureWorkers = 1
+			}
+			c.P2P.MemoryMiB, c.P2P.MaxConcurrentBlockDownloads = profile.p2p, profile.workers
+			l := must(Open(c, f.net, f.raw, nil, func() uint64 { return f.now }))
+			defer l.Close()
+			check(t, l.Adopt(a))
+			before := l.View()
+			cursor := l.Branch()
+			start := time.Now()
+			for _, frame := range b {
+				check(t, cursor.Adopt([][]byte{frame}))
+			}
+			t.Logf("depth=%d forward=%d replay=%d undo=%d elapsed=%v", depth, cursor.validated, l.replays.Load(), l.rollbacks.Load(), time.Since(start))
+			if cursor.validated != uint64(depth) || l.replays.Load() != 0 || l.rollbacks.Load() != uint64(depth) || l.View() != before {
+				t.Fatal("prefix replay or displaced tie")
+			}
+			check(t, l.View().Audit())
+			if reference == nil {
+				reference = before
+			}
+			if !bytes.Equal(reference.Metadata(), before.Metadata()) || reference.Work().Cmp(before.Work()) != 0 {
+				t.Fatal("profile mismatch")
+			}
+			check(t, reference.Walk(func(r state.Record) error {
+				if before.Record(r.Key) != r {
+					return state.ErrParent
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+func TestRebaseMatchesFullValidation(t *testing.T) {
+	f := setup(t)
+	l := f.open(t, nil)
+	sender := identity.DeriveAddress(f.key.PublicKey())
+	transfer := f.transfer(state.Address{3}, "0.00002")
+	first := f.withdraw(sender)
+	other := f.withdraw(state.Address{7})
+	pool := mempool.New(l.validator, l.initial, 32*config.MiB)
+	for _, tx := range []transaction.Transaction{transfer, first, other} {
+		pool.Add(tx, 0)
+	}
+	l.Add(first)
+	f.mine(t, l, f.key)
+	parent := l.initial
+	for _, v := range []*state.View{l.View(), l.initial} {
+		before, _, err := pool.Snapshot(parent.Tip())
+		parent = v
+		check(t, err)
+		ref := mempool.New(l.validator, v, 32*config.MiB)
+		for _, tx := range before {
+			ref.Add(tx, f.now)
+		}
+		pool.Rebase(v, nil, f.now)
+		count, used, pending, _ := pool.Stats()
+		n, u, p, _ := ref.Stats()
+		if count != n || used != u || pending != p {
+			t.Fatal(count, used, pending, n, u, p)
+		}
+		a, _, err := pool.Snapshot(v.Tip())
+		check(t, err)
+		b, _, err := ref.Snapshot(v.Tip())
+		check(t, err)
+		for i, tx := range a {
+			if !bytes.Equal(must(transaction.Marshal(tx)), must(transaction.Marshal(b[i]))) {
+				t.Fatal("order mismatch")
+			}
+		}
+	}
+}
+
+func TestBatchFeeReplacement(t *testing.T) {
+	f := setup(t)
+	l := f.open(t, nil)
+	ctx := transaction.Context{ChainID: f.net.ChainID}
+	recipients := []transaction.Recipient{{RecipientAddress: identity.Address{1}, Amount: amount("1")}, {RecipientAddress: identity.Address{2}, Amount: amount("2")}}
+	add := func(fee string) validation.Result {
+		tx := must(transaction.NewBatchTransfer(0, 20, f.key.PublicKey(), recipients, amount(fee)))
+		check(t, ctx.Sign(tx, f.key))
+		return l.Add(tx)
+	}
+	if add("0.00001").Status != validation.PendingFunding || add("0.00002").Status != validation.PendingFunding {
+		t.Fatal("replacement")
+	}
+	recipients[0], recipients[1] = recipients[1], recipients[0]
+	if !errors.Is(add("0.00003").Err, mempool.ErrConflict) {
+		t.Fatal("recipient order changed")
 	}
 }

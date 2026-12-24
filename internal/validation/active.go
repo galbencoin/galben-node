@@ -79,7 +79,7 @@ func (a *Active) RevertBlock(expected state.Hash) error {
 }
 
 // DropUndoThrough releases old local rollback roots. A deeper fork then
-// needs reconstruction from an earlier validated checkpoint or genesis.
+// needs reconstruction from the verified genesis state.
 func (a *Active) DropUndoThrough(height uint64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

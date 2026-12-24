@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -49,14 +50,14 @@ func (r Record) Size() uint64 {
 	return total
 }
 
-func (r Record) encode() []byte {
+func (r Record) encode() ([]byte, error) {
 	data := new(bytes.Buffer)
 	for _, x := range []any{r.Header, r.Work, r.Fees, r.Body, r.Undo} {
 		if err := binary.Write(data, binary.BigEndian, x); err != nil {
-			panic(err)
+			return nil, err
 		}
 	}
-	return data.Bytes()
+	return data.Bytes(), nil
 }
 
 func decode(raw []byte) (Record, error) {
@@ -75,20 +76,22 @@ func decode(raw []byte) (Record, error) {
 }
 
 type Store struct {
-	mu           sync.RWMutex
-	db           *pebble.DB
-	root         string
-	cfg          config.Config
-	net          protocol.NetworkConfig
-	files, undo  *blockfile.Files
-	generation   byte
-	tip          Hash
-	initialized  bool
-	used         uint64
-	live         map[Hash]liveRecord
-	alternatives map[Hash]liveRecord
-	dirty        map[segment]bool
-	shrinking    bool
+	mu                 sync.RWMutex
+	db                 *pebble.DB
+	root               string
+	cfg                config.Config
+	net                protocol.NetworkConfig
+	files, undo        *blockfile.Files
+	generation         byte
+	tip                Hash
+	initialized        bool
+	used               uint64
+	live               map[Hash]liveRecord
+	alternatives       map[Hash]liveRecord
+	dirty              map[segment]bool
+	shrinking          bool
+	earliest, sequence uint64
+	intents            map[Hash]uint64
 }
 
 func key(prefix byte, h Hash) []byte  { return append([]byte{prefix}, h[:]...) }
@@ -104,11 +107,10 @@ func (s *Store) get(k []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer closer.Close()
-	return bytes.Clone(data), nil
+	return bytes.Clone(data), closer.Close()
 }
 
-func (s *Store) scan(prefix []byte, fn func(k, v []byte) error) error {
+func (s *Store) scan(prefix []byte, fn func(k, v []byte) error) (result error) {
 	if s.db == nil {
 		return ErrClosed
 	}
@@ -121,7 +123,7 @@ func (s *Store) scan(prefix []byte, fn func(k, v []byte) error) error {
 	if err != nil {
 		return err
 	}
-	defer it.Close()
+	defer func() { result = errors.Join(result, it.Close()) }()
 	for valid := it.First(); valid; valid = it.Next() {
 		if err = fn(it.Key(), it.Value()); err != nil {
 			return err
@@ -203,7 +205,7 @@ func Open(c config.Config, net protocol.NetworkConfig) (*Store, error) {
 		return nil, err
 	}
 	root := c.Directory(net.Mode)
-	for _, dir := range []string{"database", "snapshots", "temporary", "pending"} {
+	for _, dir := range []string{"database", "temporary", "pending"} {
 		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
 			return nil, err
 		}
@@ -214,20 +216,20 @@ func Open(c config.Config, net protocol.NetworkConfig) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{alternatives: make(map[Hash]liveRecord), live: make(map[Hash]liveRecord), dirty: make(map[segment]bool), root: root, cfg: c, net: net, db: db}
+	s := &Store{intents: make(map[Hash]uint64), alternatives: make(map[Hash]liveRecord), live: make(map[Hash]liveRecord), dirty: make(map[segment]bool), root: root, cfg: c, net: net, db: db}
 	if err = s.recover(); err != nil {
-		db.Close()
-		return nil, err
+		return nil, errors.Join(err, db.Close())
 	}
 	return s, nil
 }
 
 func (s *Store) recover() error {
 	var fingerprint bytes.Buffer
-	fingerprint.WriteString("GLB5:1")
+	fingerprint.WriteString("GLB5:2")
 	if err := binary.Write(&fingerprint, binary.BigEndian, s.net); err != nil {
 		return err
 	}
+	legacy := false
 	stored, err := s.get([]byte("network"))
 	if errors.Is(err, ErrMissing) {
 		// Never claim a different database or silently discard existing data files.
@@ -245,6 +247,8 @@ func (s *Store) recover() error {
 		}
 	} else if err != nil {
 		return err
+	} else if bytes.Equal(stored, append([]byte("GLB5:1"), fingerprint.Bytes()[6:]...)) {
+		legacy = true
 	} else if !bytes.Equal(stored, fingerprint.Bytes()) {
 		return ErrNetwork
 	}
@@ -267,6 +271,27 @@ func (s *Store) recover() error {
 	if err != nil {
 		return err
 	}
+	if err = s.scan([]byte{'J'}, func(k, v []byte) error {
+		if len(k) != 65 || len(v) != 8 {
+			return blockfile.ErrCorrupt
+		}
+		seq := binary.BigEndian.Uint64(v)
+		if seq == 0 {
+			return blockfile.ErrCorrupt
+		}
+		s.intents[Hash(k[1:])] = seq
+		s.sequence = max(s.sequence, seq)
+		return nil
+	}); err != nil {
+		return err
+	}
+	var current Record
+	if legacy && s.initialized {
+		current, err = s.record(s.tip)
+		if err != nil {
+			return err
+		}
+	}
 	endsCheck, revCheck := map[uint64]uint64{}, map[uint64]uint64{}
 	ends, rev := map[uint64]uint64{}, map[uint64]uint64{}
 	err = s.scan([]byte{'B'}, func(k, v []byte) error {
@@ -286,6 +311,13 @@ func (s *Store) recover() error {
 		}
 		for _, u := range r.Undo {
 			rev[u.File] = max(rev[u.File], u.End())
+		}
+		if legacy && s.initialized && (bytes.Compare(r.Work[:], current.Work[:]) > 0 || r.Work == current.Work && r.Header.Height > current.Header.Height) {
+			s.sequence++
+			if e = s.db.Set(key('J', hash), binary.BigEndian.AppendUint64(nil, s.sequence), pebble.Sync); e != nil {
+				return e
+			}
+			s.intents[hash] = s.sequence
 		}
 		s.track(hash, r)
 		if r.Header.Height != 0 {
@@ -330,6 +362,12 @@ func (s *Store) recover() error {
 	if err = s.discard(1 - s.generation); err != nil {
 		return err
 	}
+	s.updateEarliest()
+	if legacy {
+		if err = s.db.Set([]byte("network"), fingerprint.Bytes(), pebble.Sync); err != nil {
+			return err
+		}
+	}
 	return s.ensureIndexes()
 }
 
@@ -360,6 +398,11 @@ func (s *Store) checkSpace() error {
 
 // Save writes a validated candidate, independently of whether it wins selection.
 func (s *Store) Save(b *block.Block, parent, next *state.View) error {
+	return s.Stage(b, parent, next, true)
+}
+
+// Stage records an intent only for a complete unit of adoption.
+func (s *Store) Stage(b *block.Block, parent, next *state.View, complete bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
@@ -389,7 +432,12 @@ func (s *Store) Save(b *block.Block, parent, next *state.View) error {
 			return err
 		}
 	}
-	if !fresh && r.Body.Length != 0 && (parent == nil || len(r.Undo) != 0) {
+	active, e := s.active(b.Header.Height)
+	if e != nil && !errors.Is(e, ErrMissing) {
+		return e
+	}
+	intent := complete && s.initialized && active != b.Hash && s.intents[b.Hash] == 0
+	if !intent && !fresh && r.Body.Length != 0 && (parent == nil || len(r.Undo) != 0) {
 		return nil
 	}
 	batch := s.db.NewBatch()
@@ -424,18 +472,107 @@ func (s *Store) Save(b *block.Block, parent, next *state.View) error {
 			data = data[n:]
 		}
 	}
-	if err = batch.Set(key('B', b.Hash), r.encode(), nil); err != nil {
+	encoded, err := r.encode()
+	if err != nil {
 		return err
+	}
+	if err = batch.Set(key('B', b.Hash), encoded, nil); err != nil {
+		return err
+	}
+	if intent {
+		s.sequence++
+		if err = batch.Set(key('J', b.Hash), binary.BigEndian.AppendUint64(nil, s.sequence), nil); err != nil {
+			return err
+		}
 	}
 	if err = batch.Commit(pebble.Sync); err != nil {
 		return fmt.Errorf("publish record: %w", err)
 	}
+	if intent {
+		s.intents[b.Hash] = s.sequence
+	}
 	s.track(b.Hash, r)
 	if r.Header.Height != 0 {
 		s.used += r.Size() - oldSize
-		if oldSize == 0 {
+		if active == b.Hash {
+			if r.Header.Height+1 == s.earliest {
+				s.updateEarliest()
+			}
+		} else if oldSize == 0 {
 			s.alternatives[b.Hash] = s.live[b.Hash]
 		}
 	}
 	return nil
+}
+
+func (s *Store) Pending() []Hash {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ids := make([]Hash, 0, len(s.intents))
+	for id := range s.intents {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return s.intents[ids[i]] < s.intents[ids[j]] })
+	return ids
+}
+
+func (s *Store) Resolve(id Hash) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return ErrClosed
+	}
+	if s.intents[id] == 0 {
+		return nil
+	}
+	if err := s.db.Delete(key('J', id), pebble.Sync); err != nil {
+		return err
+	}
+	delete(s.intents, id)
+	return nil
+}
+
+// Usage separates the pruning charge from segment file lengths and free
+// filesystem space. Only explicit diagnostics enumerate the files.
+type Usage struct {
+	LiveBytes, SegmentBytes, FreeBytes, ReserveBytes uint64
+	PendingSegments                                  int
+}
+
+func (s *Store) Usage() (Usage, error) {
+	s.mu.RLock()
+	if s.db == nil {
+		s.mu.RUnlock()
+		return Usage{}, ErrClosed
+	}
+	u := Usage{LiveBytes: s.used, ReserveBytes: s.cfg.MinFreeDiskGiB * config.GiB, PendingSegments: len(s.dirty)}
+	s.mu.RUnlock()
+	for _, dir := range []string{"blocks", "undo"} {
+		entries, err := os.ReadDir(filepath.Join(s.root, dir))
+		if err != nil {
+			return u, err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || filepath.Ext(entry.Name()) != ".dat" {
+				continue
+			}
+			info, err := entry.Info()
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return u, err
+			}
+			u.SegmentBytes += uint64(info.Size())
+		}
+	}
+	free, err := blockfile.Available(s.root)
+	u.FreeBytes = free
+	return u, err
+}
+
+func (s *Store) HasPending() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.intents) != 0
 }

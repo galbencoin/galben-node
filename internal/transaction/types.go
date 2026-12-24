@@ -1,6 +1,7 @@
 package transaction
 
 import (
+	"bytes"
 	"galben.org/node/internal/identity"
 	"galben.org/node/internal/monetary"
 )
@@ -81,4 +82,14 @@ type BatchTransfer struct {
 	Recipients       []Recipient
 	Fee              monetary.Amount
 	Signature        [identity.SignatureSize]byte
+}
+
+// SamePayment compares canonical, validated transfer encodings. In version
+// one, only the trailing fee and signature may change during replacement.
+func SamePayment(a, b []byte) bool {
+	if len(a) != len(b) || len(a) < 2 || a[0] != Version || (a[1] != TypeTransfer && a[1] != TypeBatchTransfer) {
+		return false
+	}
+	end := len(a) - identity.SignatureSize - len(monetary.Amount{})
+	return end > 2 && bytes.Equal(a[:end], b[:end])
 }

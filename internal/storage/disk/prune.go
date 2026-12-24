@@ -50,6 +50,33 @@ func (s *Store) prune(limit uint64, busy func() bool) error {
 		return nil
 	}
 	tip := s.live[s.tip].height
+	// Keep the candidate path and the active undo suffix needed to replay it.
+	pinned := make(map[Hash]bool)
+	retainAfter := tip
+	for id := range s.intents {
+		for !pinned[id] {
+			if busy != nil && busy() {
+				return nil
+			}
+			r, e := s.record(id)
+			if e != nil {
+				return e
+			}
+			active, e := s.active(r.Header.Height)
+			if e != nil && !errors.Is(e, ErrMissing) {
+				return e
+			}
+			if active == id {
+				retainAfter = min(retainAfter, r.Header.Height)
+				break
+			}
+			if r.Header.Height == 0 {
+				return blockfile.ErrCorrupt
+			}
+			pinned[id] = true
+			id = r.Header.PreviousBlockHash
+		}
+	}
 	var candidates []victim
 	pressure := limit != 0 && (s.used > limit || s.shrinking)
 	s.shrinking = pressure
@@ -58,6 +85,7 @@ func (s *Store) prune(limit uint64, busy func() bool) error {
 	if pressure {
 		records = s.live
 	}
+	expiredByID := make(map[Hash]bool)
 	for id, r := range records {
 		if busy != nil && busy() {
 			return nil
@@ -66,10 +94,22 @@ func (s *Store) prune(limit uint64, busy func() bool) error {
 			continue
 		}
 		_, side := s.alternatives[id]
+		if pinned[id] || (!side && r.height > retainAfter) {
+			continue
+		}
 		expired := false
 		if side {
 			h, parent := r.height-1, r.parent
+			var path []Hash
 			for {
+				if busy != nil && busy() {
+					return nil
+				}
+				if known, ok := expiredByID[parent]; ok {
+					expired = known
+					break
+				}
+				path = append(path, parent)
 				if h < tip && tip-h > config.MaxAlternativeBranchDepth {
 					expired = true
 					break
@@ -90,6 +130,9 @@ func (s *Store) prune(limit uint64, busy func() bool) error {
 				}
 				parent = prev.Header.PreviousBlockHash
 				h--
+			}
+			for _, hash := range path {
+				expiredByID[hash] = expired
 			}
 		}
 		if expired || pressure {
@@ -144,11 +187,18 @@ func (s *Store) drop(id Hash) error {
 	old := s.live[id]
 	r.Body = blockfile.Ref{}
 	r.Undo = nil
-	if err = b.Set(key('B', id), r.encode(), nil); err != nil {
+	encoded, err := r.encode()
+	if err != nil {
+		return err
+	}
+	if err = b.Set(key('B', id), encoded, nil); err != nil {
 		return err
 	}
 	if err = b.Commit(pebble.Sync); err != nil {
 		return err
+	}
+	if _, side := s.alternatives[id]; !side {
+		s.earliest = max(s.earliest, old.height+1)
 	}
 	delete(s.live, id)
 	delete(s.alternatives, id)
@@ -168,27 +218,56 @@ type segment struct {
 // Move surviving records before unlinking a mixed segment. Each reference
 // switch is durable, so a crash leaves only unreferenced bytes to reclaim.
 func (s *Store) compact(busy func() bool) error {
+	if len(s.dirty) == 0 {
+		return nil
+	}
+	groups := make(map[segment][]Hash)
+	for id, r := range s.live {
+		if busy != nil && busy() {
+			return nil
+		}
+		add := func(seg segment) {
+			if s.dirty[seg] {
+				ids := groups[seg]
+				if len(ids) == 0 || ids[len(ids)-1] != id {
+					groups[seg] = append(ids, id)
+				}
+			}
+		}
+		add(segment{false, r.body.File})
+		for _, u := range r.undo {
+			add(segment{true, u.File})
+		}
+	}
+	// Reclaim empty files first, before allocating space for mixed files.
 	for seg := range s.dirty {
+		if busy != nil && busy() {
+			return nil
+		}
+		if len(groups[seg]) != 0 {
+			continue
+		}
+		f := s.files
+		if seg.undo {
+			f = s.undo
+		}
+		if err := f.Remove(seg.file); err != nil {
+			return err
+		}
+		delete(s.dirty, seg)
+	}
+	for seg := range s.dirty {
+		if busy != nil && busy() {
+			return nil
+		}
 		f := s.files
 		if seg.undo {
 			f = s.undo
 		}
 		f.Rotate()
-		for id, live := range s.live {
+		for _, id := range groups[seg] {
 			if busy != nil && busy() {
 				return nil
-			}
-			match := !seg.undo && live.body.File == seg.file
-			if seg.undo {
-				for _, u := range live.undo {
-					if u.File == seg.file {
-						match = true
-						break
-					}
-				}
-			}
-			if !match {
-				continue
 			}
 			r, err := s.record(id)
 			if err != nil {
@@ -213,7 +292,11 @@ func (s *Store) compact(busy func() bool) error {
 			} else if err = move(&r.Body); err != nil {
 				return err
 			}
-			if err = s.db.Set(key('B', id), r.encode(), pebble.Sync); err != nil {
+			encoded, err := r.encode()
+			if err != nil {
+				return err
+			}
+			if err = s.db.Set(key('B', id), encoded, pebble.Sync); err != nil {
 				return err
 			}
 			s.track(id, r)
@@ -233,14 +316,20 @@ func (s *Store) compact(busy func() bool) error {
 func (s *Store) Earliest() uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.earliest
+}
+
+func (s *Store) updateEarliest() {
+	s.earliest = 0
 	id := s.tip
 	for {
 		r, ok := s.live[id]
 		if !ok || r.height == 0 {
-			return 0
+			return
 		}
 		if _, ok = s.live[r.parent]; !ok {
-			return r.height
+			s.earliest = r.height
+			return
 		}
 		id = r.parent
 	}

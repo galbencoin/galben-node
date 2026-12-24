@@ -39,3 +39,27 @@ func TestQuotaEvictionAndOrder(t *testing.T) {
 		t.Fatal("failed replacement changed pool")
 	}
 }
+
+func TestShortCollision(t *testing.T) {
+	p := New(nil, nil, 10000)
+	a := &entry{id: state.ID{1}, raw: []byte{1}, fee: 1}
+	b := &entry{id: state.ID{2}, raw: []byte{2}, fee: 2, slot: slot{timestamp: 1}}
+	if !p.insert(a, nil) || !p.insert(b, nil) || p.Match(a.shortID) != nil {
+		t.Fatal("ambiguous match")
+	}
+	c := &entry{id: state.ID{3}, raw: []byte{3}, fee: 3, shortID: [8]byte{1}, slot: b.slot}
+	if !p.insert(c, b) || len(p.Match(a.shortID)) != 1 || p.pageIDs != nil {
+		t.Fatal("collision removal or eager page sort")
+	}
+}
+
+func BenchmarkShortMatch(b *testing.B) {
+	p := New(nil, nil, 1<<30)
+	for i := range 10000 {
+		id := state.ID{byte(i), byte(i >> 8)}
+		p.insert(&entry{id: id, shortID: [8]byte{byte(i), byte(i >> 8)}, raw: []byte{1}, slot: slot{timestamp: uint64(i)}}, nil)
+	}
+	for b.Loop() {
+		p.Match([8]byte{2})
+	}
+}

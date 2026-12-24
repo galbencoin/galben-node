@@ -3,6 +3,7 @@ package ledger
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,26 +21,32 @@ import (
 	"galben.org/node/internal/validation"
 )
 
-// Fetch supplies missing historical bytes, never trusted state. It must not
-// call back into this ledger while a branch is being reconstructed.
+// Fetch supplies missing historical bytes, never trusted state.
 type Fetch func(state.Hash) ([]byte, error)
+
+// Publication takes mu before store, queue or pool locks. Network callbacks
+// run without any of these locks and must return an owned frame.
 type Ledger struct {
-	mu              sync.RWMutex
-	cfg             config.Config
-	db              *disk.Store
-	initial, active *state.View
-	validator       *validation.Validator
-	queue           *validation.Pending
-	pool            *mempool.Pool
-	fetch           Fetch
-	now             func() uint64
-	pending         map[state.Hash]uint64
-	sequence        uint64
-	busy            atomic.Int32
-	stop, done      chan struct{}
-	closed, dirty   bool
-	checkpoint      *state.View
-	maintenanceErr  error
+	mu                 sync.RWMutex
+	cfg                config.Config
+	db                 *disk.Store
+	initial, active    *state.View
+	validator          *validation.Validator
+	queue              *validation.Pending
+	pool               *mempool.Pool
+	fetch              Fetch
+	now                func() uint64
+	pending            map[state.Hash]uint64
+	sequence           uint64
+	busy               atomic.Int32
+	replays, rollbacks atomic.Uint64
+	stop, done         chan struct{}
+	closed, dirty      bool
+	fetchFrame         func(state.Hash) ([]byte, func(), error)
+	issues             map[string]error
+	detached           []detachedBlock
+	retrying           atomic.Bool
+	reinsertion        ReinsertionStats
 }
 
 func Open(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, clock func() uint64) (*Ledger, error) {
@@ -89,7 +96,10 @@ func Open(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, 
 	if clock == nil {
 		clock = func() uint64 { return uint64(time.Now().Unix()) }
 	}
-	l := &Ledger{cfg: c, db: db, initial: initial, active: active, validator: validator, queue: validator.NewPending(clock), pool: mempool.New(validator, active, c.MempoolMiB*config.MiB), fetch: fetch, now: clock, pending: map[state.Hash]uint64{}, stop: make(chan struct{}), done: make(chan struct{}), dirty: true}
+	l := &Ledger{cfg: c, db: db, initial: initial, active: active, validator: validator, queue: validator.NewPending(clock), pool: mempool.New(validator, active, c.MempoolMiB*config.MiB), now: clock, pending: map[state.Hash]uint64{}, stop: make(chan struct{}), done: make(chan struct{}), dirty: true}
+	l.issues = make(map[string]error)
+	l.report("recovery", l.recoverPending())
+	l.fetch = fetch
 	success = true
 	go l.background()
 	return l, nil
@@ -117,15 +127,6 @@ func (l *Ledger) maintain() {
 	if l.closed {
 		return
 	}
-	if l.checkpoint != nil {
-		if l.checkpoint == l.active {
-			if err := l.db.Snapshot(l.active); err != nil {
-				l.maintenanceErr = err
-				return
-			}
-		}
-		l.checkpoint = nil
-	}
 	if !l.dirty {
 		return
 	}
@@ -135,8 +136,11 @@ func (l *Ledger) maintain() {
 		if errors.Is(err, disk.ErrBusy) {
 			return
 		}
-		l.maintenanceErr = err
+		l.issues["prune"] = err
 		return
+	}
+	if !interrupted {
+		delete(l.issues, "prune")
 	}
 	l.dirty = interrupted
 }
@@ -144,7 +148,21 @@ func (l *Ledger) maintain() {
 func (l *Ledger) MaintenanceError() error {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	return l.maintenanceErr
+	var result error
+	for op, e := range l.issues {
+		result = errors.Join(result, fmt.Errorf("%s: %w", op, e))
+	}
+	return result
+}
+
+func (l *Ledger) report(op string, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err == nil {
+		delete(l.issues, op)
+	} else {
+		l.issues[op] = err
+	}
 }
 
 func (l *Ledger) Close() error {
@@ -257,3 +275,5 @@ func (l *Ledger) Complete(job *mining.Job, nonce mining.Nonce, signer block.Sign
 	}
 	return raw, r
 }
+
+func (l *Ledger) StorageUsage() (disk.Usage, error) { return l.db.Usage() }

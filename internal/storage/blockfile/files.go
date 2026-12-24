@@ -58,8 +58,7 @@ func SyncDir(path string) error {
 	if err != nil {
 		return err
 	}
-	defer d.Close()
-	return d.Sync()
+	return errors.Join(d.Sync(), d.Close())
 }
 
 // Recover trims only unpublished tails and removes unreferenced segments.
@@ -113,7 +112,7 @@ func (f *Files) Rotate() {
 	}
 }
 
-func (f *Files) Append(data []byte) (Ref, error) {
+func (f *Files) Append(data []byte) (ref Ref, result error) {
 	length := uint64(len(data))
 	if length == 0 || length+HeaderSize > f.limit {
 		return Ref{}, ErrCorrupt
@@ -135,7 +134,7 @@ func (f *Files) Append(data []byte) (Ref, error) {
 	if err != nil {
 		return Ref{}, err
 	}
-	defer file.Close()
+	defer func() { result = errors.Join(result, file.Close()) }()
 	var h [HeaderSize]byte
 	copy(h[:], "GLBN")
 	h[4] = 1
@@ -160,7 +159,7 @@ func (f *Files) Append(data []byte) (Ref, error) {
 	return r, nil
 }
 
-func (f *Files) Read(r Ref) ([]byte, error) {
+func (f *Files) Read(r Ref) (raw []byte, result error) {
 	if r.Length == 0 || r.Length > f.limit || r.Offset > f.limit || r.End() > f.limit {
 		return nil, ErrCorrupt
 	}
@@ -168,7 +167,7 @@ func (f *Files) Read(r Ref) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer func() { result = errors.Join(result, file.Close()) }()
 	var h [HeaderSize]byte
 	if _, err = file.ReadAt(h[:], int64(r.Offset)); err != nil {
 		return nil, err
@@ -195,11 +194,14 @@ func (f *Files) Remove(n uint64) error {
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return SyncDir(f.dir)
 }
 
 // Slice is used by the transaction index; its caller checks the identifier.
-func (f *Files) Slice(r Ref, offset, length uint64) ([]byte, error) {
+func (f *Files) Slice(r Ref, offset, length uint64) (raw []byte, result error) {
 	if length > r.Length || offset > r.Length-length || r.End() > f.limit {
 		return nil, ErrCorrupt
 	}
@@ -207,7 +209,7 @@ func (f *Files) Slice(r Ref, offset, length uint64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer func() { result = errors.Join(result, file.Close()) }()
 	out := make([]byte, length)
 	_, err = file.ReadAt(out, int64(r.Offset+HeaderSize+offset))
 	return out, err
