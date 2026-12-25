@@ -319,3 +319,104 @@ func TestLocalTransitionRetry(t *testing.T) {
 		t.Fatal("retained transition")
 	}
 }
+
+func TestFutureExpiry(t *testing.T) {
+	f := setup()
+	p := f.initial
+	b := f.candidate(p)
+	b.Header.Timestamp = 100
+	seal(b, f.id, f.key)
+	raw := must(b.MarshalBinary())
+	limits := DefaultLimits()
+	limits.MaxFutureBlocks = 1
+	limits.MaxPendingBlocksMemory = uint64(len(raw))
+	now, elapsed := uint64(39), uint64(time.Minute)
+	q := must(New(limits)).NewPending(func() uint64 { return now })
+	q.elapsed = func() uint64 { return elapsed }
+	if r := q.Submit(p, raw); r.Status != PendingValidation {
+		t.Fatal(r)
+	}
+	elapsed += uint64(15*time.Minute) - 1
+	now = 1
+	if r := q.Submit(p, raw); r.Status != Duplicate {
+		t.Fatal(r)
+	}
+	// The network clock moves back between selection and revalidation.
+	q.now = func() uint64 {
+		q.now = func() uint64 { return now }
+		return 40
+	}
+	if res := q.RetryFuture(p); len(res) != 1 || res[0].Status != Duplicate {
+		t.Fatal(res)
+	}
+	q.Sweep()
+	if n, m, used := q.Stats(); n != 0 || m != 1 || used != uint64(len(raw)) {
+		t.Fatal(n, m, used)
+	}
+	elapsed++
+	q.Sweep()
+	q.Sweep()
+	if n, m, used := q.Stats(); n != 0 || m != 0 || used != 0 || !q.Retire(p.Tip()) {
+		t.Fatal(n, m, used)
+	}
+	if r := q.Submit(p, raw); r.Status != PendingValidation {
+		t.Fatal(r)
+	}
+}
+
+func TestSweepDuringFuturePromotion(t *testing.T) {
+	f := setup()
+	p := f.initial
+	b := f.candidate(p)
+	b.Header.Timestamp = 100
+	seal(b, f.id, f.key)
+	raw := must(b.MarshalBinary())
+	var elapsed uint64
+	q := f.v.NewPending(func() uint64 { return 39 })
+	q.elapsed = func() uint64 { return elapsed }
+	if r := q.Submit(p, raw); r.Status != PendingValidation {
+		t.Fatal(r)
+	}
+	// Pause validation after RetryFuture has claimed the frame.
+	claimed, resume := make(chan struct{}), make(chan struct{})
+	calls := 0
+	q.now = func() uint64 {
+		calls++
+		if calls == 2 {
+			close(claimed)
+			<-resume
+		}
+		return 40
+	}
+	done := make(chan []Result, 1)
+	go func() { done <- q.RetryFuture(p) }()
+	select {
+	case <-claimed:
+	case res := <-done:
+		t.Fatal(res)
+	}
+	elapsed = uint64(15 * time.Minute)
+	q.Sweep()
+	n, m, used := q.Stats()
+	close(resume)
+	res := <-done
+	if n != 0 || m != 1 || used != uint64(len(raw)) {
+		t.Fatal(n, m, used)
+	}
+	if len(res) != 1 || res[0].Status != PendingActivation {
+		t.Fatal(res)
+	}
+	elapsed += uint64(15 * time.Minute)
+	q.Sweep()
+	if n, m, used := q.Stats(); n != 1 || m != 0 || used != uint64(len(raw)) {
+		t.Fatal(n, m, used)
+	}
+	q.now = func() uint64 { return 300 }
+	if r, _, ok := q.Take(p); !ok || r.Status != Valid {
+		t.Fatal(r)
+	}
+	q.Confirm(b.Hash)
+	if n, m, used := q.Stats(); n != 0 || m != 0 || used != 0 {
+		t.Fatal(n, m, used)
+	}
+}

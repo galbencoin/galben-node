@@ -133,9 +133,10 @@ func (q *Pending) expire() {
 const (
 	familyIdle      = 5 * time.Minute
 	contextLifetime = 15 * time.Minute
+	futureLifetime  = 15 * time.Minute
 )
 
-// Sweep only discards unverified frames lacking context. A family retains
+// Sweep discards expired frames waiting for context or network time. A family retains
 // its non-renewal marks throughout any active reservation or queued work.
 func (q *Pending) Sweep() {
 	q.mu.Lock()
@@ -223,15 +224,7 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool) Result {
 		if local {
 			return failure(protocol.ErrBeforeParent)
 		}
-		if q.future[hash] != nil {
-			return Result{Status: Duplicate}
-		}
-		if len(q.future) >= l.MaxFutureBlocks || size > l.MaxPendingBlocksMemory-q.used {
-			return full
-		}
-		q.future[hash] = &entry{raw: bytes.Clone(raw), owner: k, hash: hash, activation: h.Timestamp}
-		q.used += size
-		return r
+		return q.deferFrame(raw, k, hash, h.Timestamp, r)
 	}
 	old := q.future[hash]
 	available := l.MaxPendingBlocksMemory - q.used
@@ -460,6 +453,11 @@ func (q *Pending) DeferContext(raw []byte) Result {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.deferFrame(raw, owner(&h), hash, h.Timestamp, Result{Status: MissingContext, Err: state.ErrContext})
+}
+
+// deferFrame runs with q.mu held. Only the first admission sets the deadline.
+func (q *Pending) deferFrame(raw []byte, k producer, hash state.Hash, timestamp uint64, r Result) Result {
 	if q.future[hash] != nil {
 		return Result{Status: Duplicate}
 	}
@@ -467,9 +465,13 @@ func (q *Pending) DeferContext(raw []byte) Result {
 	if len(q.future) >= l.MaxFutureBlocks || uint64(len(raw)) > l.MaxPendingBlocksMemory-q.used {
 		return Result{Status: ResourceLimit, Err: ErrCapacity}
 	}
-	q.future[hash] = &entry{raw: bytes.Clone(raw), owner: owner(&h), hash: hash, activation: h.Timestamp, expires: q.elapsed() + uint64(contextLifetime)}
+	lifetime := contextLifetime
+	if r.Status == PendingValidation {
+		lifetime = futureLifetime
+	}
+	q.future[hash] = &entry{raw: bytes.Clone(raw), owner: k, hash: hash, activation: timestamp, expires: q.elapsed() + uint64(lifetime)}
 	q.used += uint64(len(raw))
-	return Result{Status: MissingContext, Err: state.ErrContext}
+	return r
 }
 
 // ReadyFrame only serves candidates that passed complete prevalidation.
