@@ -716,3 +716,24 @@ func BenchmarkReopen(b *testing.B) {
 		check(b, l.Close())
 	}
 }
+
+func TestReservedMaintenance(t *testing.T) {
+	f := setup(t)
+	owner := f.open(t, nil)
+	// Drive the scheduler deterministically without waiting for its timer.
+	l := &Ledger{db: owner.db, dirty: true, issues: make(map[string]error)}
+	l.busy.Add(1)
+	defer l.busy.Add(-1)
+	for range pruneDeferrals {
+		if !l.maintain() {
+			t.Fatal("lost work during foreground access")
+		}
+	}
+	if stats := l.PruneStats(); stats.Interruptions != pruneDeferrals || l.pruneSince.IsZero() {
+		t.Fatal(stats)
+	}
+	if l.maintain() || l.dirty || l.PruneStats().PendingAge != 0 {
+		t.Fatal("reserved maintenance did not complete")
+	}
+	check(t, l.MaintenanceError())
+}

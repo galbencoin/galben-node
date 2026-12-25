@@ -187,17 +187,23 @@ func (f *Files) Read(r Ref) (raw []byte, result error) {
 }
 
 func (f *Files) Remove(n uint64) error {
+	_, err := f.RemoveExisting(n)
+	return err
+}
+
+// RemoveExisting distinguishes a successful unlink from an already absent file.
+func (f *Files) RemoveExisting(n uint64) (bool, error) {
 	if n == f.last {
 		f.Rotate()
 	}
 	err := os.Remove(f.path(n))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	return SyncDir(f.dir)
+	return true, SyncDir(f.dir)
 }
 
 // Slice is used by the transaction index; its caller checks the identifier.

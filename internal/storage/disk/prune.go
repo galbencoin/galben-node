@@ -1,8 +1,10 @@
 package disk
 
 import (
+	"container/heap"
 	"errors"
-	"sort"
+	"iter"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 
@@ -32,52 +34,206 @@ type victim struct {
 	side, expired bool
 }
 
-// Prune yields before publishing each deletion if foreground work arrives.
-// A cancelled pass can be restarted without rebuilding any consensus state.
-func (s *Store) Prune(busy func() bool) error {
-	if !s.mu.TryLock() {
-		return ErrBusy
+type victims []victim
+
+func (v victims) Len() int      { return len(v) }
+func (v victims) Swap(i, j int) { v[i], v[j] = v[j], v[i] }
+func (v victims) Less(i, j int) bool {
+	a, b := v[i], v[j]
+	if a.expired != b.expired {
+		return a.expired
+	}
+	if a.side != b.side {
+		return a.side
+	}
+	return a.height < b.height
+}
+func (v *victims) Push(x any) { *v = append(*v, x.(victim)) }
+func (v *victims) Pop() any {
+	n := len(*v) - 1
+	x := (*v)[n]
+	*v = (*v)[:n]
+	return x
+}
+
+type PruneStats struct {
+	BlocksRemoved, SegmentsFreed, ReferencesMoved uint64
+	LastProgress                                 time.Time
+	Blocked                                      string
+}
+
+func (s *Store) PruneStats() PruneStats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.stats
+}
+
+const pruneBatch = 256
+
+// The suspended iterator owns only in-memory selection and grouping data.
+// Resume and stop always run under the store lock, never across an open batch.
+type pruneCursor struct {
+	next     func() (struct{}, bool)
+	stop     func()
+	limit    uint64
+	revision uint64
+	added    map[Hash]bool
+	err      error
+}
+
+type pruneBudget struct {
+	yield func(struct{}) bool
+	steps int
+}
+
+func (b *pruneBudget) visit() bool {
+	b.steps++
+	if b.steps <= pruneBatch {
+		return true
+	}
+	if !b.pause() {
+		return false
+	}
+	b.steps = 1
+	return true
+}
+
+func (b *pruneBudget) pause() bool {
+	b.steps = 0
+	return b.yield(struct{}{})
+}
+
+func (s *Store) PruneRevision() uint64 { return s.revision.Load() }
+
+// PruneStep scans a bounded batch or publishes one durable change. A reserved
+// turn queues behind existing readers instead of repeatedly losing TryLock.
+func (s *Store) PruneStep(reserved bool) (bool, error) {
+	return s.pruneStep(s.cfg.PruneGiB*config.GiB, reserved)
+}
+
+func (s *Store) pruneStep(limit uint64, reserved bool) (bool, error) {
+	if reserved {
+		s.mu.Lock()
+	} else if !s.mu.TryLock() {
+		return true, ErrBusy
 	}
 	defer s.mu.Unlock()
+	if s.db == nil {
+		return false, ErrClosed
+	}
+	if !s.initialized {
+		return false, nil
+	}
+	if s.cursor != nil && s.cursor.limit != limit {
+		s.cursor.stop()
+		s.cursor = nil
+	}
+	if s.cursor == nil {
+		if s.stats.Blocked != "" && s.blockedLimit == limit && s.blockedRevision == s.PruneRevision() && len(s.dirty) == 0 {
+			return false, nil
+		}
+		c := &pruneCursor{limit: limit, revision: s.PruneRevision()}
+		c.next, c.stop = iter.Pull(func(yield func(struct{}) bool) {
+			c.err = s.prunePass(limit, &pruneBudget{yield: yield})
+		})
+		s.cursor = c
+		s.stats.Blocked = ""
+	}
+	c := s.cursor
+	if _, more := c.next(); more {
+		return true, nil
+	}
+	s.cursor = nil
+	more := c.revision != s.PruneRevision() || len(s.dirty) != 0
+	if more || c.err != nil {
+		s.stats.Blocked = ""
+	} else if s.stats.Blocked != "" {
+		s.blockedLimit, s.blockedRevision = limit, c.revision
+	}
+	return more, c.err
+}
+
+func (s *Store) Prune(busy func() bool) error {
 	return s.prune(s.cfg.PruneGiB*config.GiB, busy)
 }
 
 func (s *Store) prune(limit uint64, busy func() bool) error {
-	if s.db == nil {
-		return ErrClosed
-	}
-	if !s.initialized {
-		return nil
-	}
-	tip := s.live[s.tip].height
-	// Keep the candidate path and the active undo suffix needed to replay it.
-	pinned := make(map[Hash]bool)
-	retainAfter := tip
-	for id := range s.intents {
-		for !pinned[id] {
-			if busy != nil && busy() {
-				return nil
-			}
-			r, e := s.record(id)
-			if e != nil {
-				return e
-			}
-			active, e := s.active(r.Header.Height)
-			if e != nil && !errors.Is(e, ErrMissing) {
-				return e
-			}
-			if active == id {
-				retainAfter = min(retainAfter, r.Header.Height)
-				break
-			}
-			if r.Header.Height == 0 {
-				return blockfile.ErrCorrupt
-			}
-			pinned[id] = true
-			id = r.Header.PreviousBlockHash
+	for busy == nil || !busy() {
+		more, err := s.pruneStep(limit, false)
+		if err != nil || !more {
+			return err
 		}
 	}
-	var candidates []victim
+	return nil
+}
+
+// Keep pins until the end of the pass. Releasing a pin late is safe and a
+// revision change schedules another pass. Newly staged intents must be
+// incorporated before the next deletion, including arrivals during a walk.
+type prunePins struct {
+	pinned      map[Hash]bool
+	retainAfter uint64
+}
+
+func (p *prunePins) include(s *Store, id Hash, b *pruneBudget) error {
+	for !p.pinned[id] {
+		if !b.visit() {
+			return ErrClosed
+		}
+		r, e := s.record(id)
+		if e != nil {
+			return e
+		}
+		active, e := s.active(r.Header.Height)
+		if e != nil && !errors.Is(e, ErrMissing) {
+			return e
+		}
+		if active == id {
+			p.retainAfter = min(p.retainAfter, r.Header.Height)
+			break
+		}
+		if r.Header.Height == 0 {
+			return blockfile.ErrCorrupt
+		}
+		p.pinned[id] = true
+		id = r.Header.PreviousBlockHash
+	}
+	return nil
+}
+
+func (p *prunePins) refresh(s *Store, b *pruneBudget) error {
+	c := s.cursor
+	if c.added == nil {
+		c.added = make(map[Hash]bool)
+		for id := range s.intents {
+			if !b.visit() {
+				return ErrClosed
+			}
+			if err := p.include(s, id, b); err != nil {
+				return err
+			}
+		}
+	}
+	for len(c.added) != 0 {
+		for id := range c.added {
+			delete(c.added, id)
+			if !b.visit() {
+				return ErrClosed
+			}
+			if s.intents[id] != 0 {
+				if err := p.include(s, id, b); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) prunePass(limit uint64, b *pruneBudget) error {
+	generation, fork := s.generation, s.forkRevision
+	tip := s.live[s.tip].height
+	var candidates victims
 	pressure := limit != 0 && (s.used > limit || s.shrinking)
 	s.shrinking = pressure
 	target := limit / 100 * config.PruneTargetPercent
@@ -87,23 +243,20 @@ func (s *Store) prune(limit uint64, busy func() bool) error {
 	}
 	expiredByID := make(map[Hash]bool)
 	for id, r := range records {
-		if busy != nil && busy() {
-			return nil
+		if !b.visit() {
+			return ErrClosed
 		}
 		if r.height == 0 || id == s.tip {
 			continue
 		}
 		_, side := s.alternatives[id]
-		if pinned[id] || (!side && r.height > retainAfter) {
-			continue
-		}
 		expired := false
 		if side {
 			h, parent := r.height-1, r.parent
 			var path []Hash
 			for {
-				if busy != nil && busy() {
-					return nil
+				if !b.visit() {
+					return ErrClosed
 				}
 				if known, ok := expiredByID[parent]; ok {
 					expired = known
@@ -132,36 +285,61 @@ func (s *Store) prune(limit uint64, busy func() bool) error {
 				h--
 			}
 			for _, hash := range path {
+				if !b.visit() {
+					return ErrClosed
+				}
 				expiredByID[hash] = expired
 			}
 		}
 		if expired || pressure {
-			candidates = append(candidates, victim{id, r.height, side, expired})
+			heap.Push(&candidates, victim{id, r.height, side, expired})
 		}
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		a, b := candidates[i], candidates[j]
-		if a.expired != b.expired {
-			return a.expired
+	protected := false
+	pins := prunePins{pinned: make(map[Hash]bool), retainAfter: ^uint64(0)}
+	for len(candidates) > 0 {
+		if !b.visit() {
+			return ErrClosed
 		}
-		if a.side != b.side {
-			return a.side
-		}
-		return a.height < b.height
-	})
-	for _, v := range candidates {
+		v := heap.Pop(&candidates).(victim)
 		if !v.expired && s.used <= target {
 			break
 		}
-		if busy != nil && busy() {
-			return nil
+		if err := pins.refresh(s, b); err != nil {
+			return err
+		}
+		// Extensions preserve expiry and order. A fork can change both, even
+		// when it reuses the same height-index generation.
+		if generation != s.generation || fork != s.forkRevision {
+			return s.compact(b)
+		}
+		r, live := s.live[v.id]
+		_, side := s.alternatives[v.id]
+		if !live || v.id == s.tip || r.height == 0 || side != v.side {
+			continue
+		}
+		if pins.pinned[v.id] || !side && r.height > pins.retainAfter {
+			protected = true
+			continue
 		}
 		if err := s.drop(v.id); err != nil {
 			return err
 		}
+		s.stats.BlocksRemoved++
+		s.stats.LastProgress = time.Now()
+		if !b.pause() {
+			return ErrClosed
+		}
 	}
-	s.shrinking = false
-	return s.compact(busy)
+	s.shrinking = pressure && s.used > target
+	if s.cursor.revision == s.PruneRevision() {
+		if protected && (s.shrinking || !pressure) {
+			s.stats.Blocked = "pending activation protects branch history or active undo data"
+		} else if s.shrinking {
+			s.stats.Blocked = "only the protected active tip and genesis remain"
+		}
+	}
+	return s.compact(b)
 }
 
 func (s *Store) drop(id Hash) error {
@@ -215,16 +393,42 @@ type segment struct {
 	file uint64
 }
 
+func (s *Store) releaseSegment(seg segment, b *pruneBudget) error {
+	f := s.files
+	if seg.undo {
+		f = s.undo
+	}
+	removed, err := f.RemoveExisting(seg.file)
+	if removed {
+		s.stats.SegmentsFreed++
+		s.stats.LastProgress = time.Now()
+	}
+	if err != nil {
+		return err
+	}
+	delete(s.dirty, seg)
+	if !b.pause() {
+		return ErrClosed
+	}
+	return nil
+}
+
 // Move surviving records before unlinking a mixed segment. Each reference
 // switch is durable, so a crash leaves only unreferenced bytes to reclaim.
-func (s *Store) compact(busy func() bool) error {
+func (s *Store) compact(b *pruneBudget) error {
+	s.cursor.added = nil
 	if len(s.dirty) == 0 {
 		return nil
 	}
+	// Seal the dirty files before yielding. Foreground appends and restored
+	// bodies can only reference newer files throughout this scan.
+	s.files.Rotate()
+	s.undo.Rotate()
+	s.segmentKnown = false
 	groups := make(map[segment][]Hash)
 	for id, r := range s.live {
-		if busy != nil && busy() {
-			return nil
+		if !b.visit() {
+			return ErrClosed
 		}
 		add := func(seg segment) {
 			if s.dirty[seg] {
@@ -241,34 +445,27 @@ func (s *Store) compact(busy func() bool) error {
 	}
 	// Reclaim empty files first, before allocating space for mixed files.
 	for seg := range s.dirty {
-		if busy != nil && busy() {
-			return nil
+		if !b.visit() {
+			return ErrClosed
 		}
 		if len(groups[seg]) != 0 {
 			continue
 		}
-		f := s.files
-		if seg.undo {
-			f = s.undo
-		}
-		if err := f.Remove(seg.file); err != nil {
+		if err := s.releaseSegment(seg, b); err != nil {
 			return err
 		}
-		delete(s.dirty, seg)
 	}
 	for seg := range s.dirty {
-		if busy != nil && busy() {
-			return nil
+		if !b.visit() {
+			return ErrClosed
 		}
 		f := s.files
 		if seg.undo {
 			f = s.undo
 		}
-		s.segmentKnown = false
-		f.Rotate()
 		for _, id := range groups[seg] {
-			if busy != nil && busy() {
-				return nil
+			if !b.visit() {
+				return ErrClosed
 			}
 			r, err := s.record(id)
 			if err != nil {
@@ -290,6 +487,8 @@ func (s *Store) compact(busy func() bool) error {
 						}
 					}
 				}
+			} else if r.Body.File != seg.file {
+				return blockfile.ErrCorrupt
 			} else if err = move(&r.Body); err != nil {
 				return err
 			}
@@ -304,11 +503,15 @@ func (s *Store) compact(busy func() bool) error {
 			if _, ok := s.alternatives[id]; ok {
 				s.alternatives[id] = s.live[id]
 			}
+			s.stats.ReferencesMoved++
+			s.stats.LastProgress = time.Now()
+			if !b.pause() {
+				return ErrClosed
+			}
 		}
-		if err := f.Remove(seg.file); err != nil {
+		if err := s.releaseSegment(seg, b); err != nil {
 			return err
 		}
-		delete(s.dirty, seg)
 	}
 	return nil
 }

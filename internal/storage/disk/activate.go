@@ -168,10 +168,17 @@ func (s *Store) Activate(previous Hash, v *state.View) error {
 	} else {
 		delete(s.alternatives, v.Tip())
 	}
+	if alternatives != nil || delta != nil {
+		s.forkRevision++
+	}
+	s.revision.Add(1)
 	s.tip = v.Tip()
 	s.initialized = true
 	s.generation = g
 	delete(s.intents, s.tip)
+	if s.cursor != nil {
+		delete(s.cursor.added, s.tip)
+	}
 	if alternatives != nil || delta != nil && delta.fork < s.earliest {
 		s.updateEarliest()
 	}

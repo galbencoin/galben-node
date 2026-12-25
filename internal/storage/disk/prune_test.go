@@ -74,6 +74,98 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 		frames = append(frames, raw)
 		v = next
 	}
+	openHistory := func(t *testing.T, height int) *Store {
+		t.Helper()
+		cfg := c
+		cfg.DataDir = t.TempDir()
+		store := must(Open(cfg, net))
+		t.Cleanup(func() { check(t, store.Close()) })
+		check(t, store.Save(g, nil, views[0]))
+		check(t, store.Activate(Hash{}, views[0]))
+		for i := range height {
+			var b block.Block
+			check(t, b.UnmarshalBinary(frames[i]))
+			check(t, store.Save(&b, views[i], views[i+1]))
+			check(t, store.Activate(views[i].Tip(), views[i+1]))
+		}
+		return store
+	}
+	t.Run("bounded progress under load", func(t *testing.T) {
+		store := openHistory(t, 3)
+		limit := uint64(1)
+		stop := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			for {
+				select {
+				case <-stop:
+					done <- nil
+					return
+				default:
+				}
+				if _, err := store.Block(g.Hash); err != nil {
+					done <- err
+					return
+				}
+			}
+		}()
+		defer func() {
+			close(stop)
+			check(t, <-done)
+		}()
+		for turn := range 64 {
+			before := store.PruneStats()
+			more, err := store.pruneStep(limit, true)
+			check(t, err)
+			after := store.PruneStats()
+			if after.BlocksRemoved-before.BlocksRemoved+after.ReferencesMoved-before.ReferencesMoved+after.SegmentsFreed-before.SegmentsFreed > 1 {
+				t.Fatal("multiple publications in one turn")
+			}
+			if turn < 2 {
+				i := turn + 3
+				var b block.Block
+				check(t, b.UnmarshalBinary(frames[i]))
+				check(t, store.Save(&b, views[i], views[i+1]))
+				check(t, store.Activate(views[i].Tip(), views[i+1]))
+				if after.BlocksRemoved != uint64(turn+1) || after.SegmentsFreed != 0 {
+					t.Fatal("no logical progress during extensions", after)
+				}
+			}
+			if !more {
+				if after.BlocksRemoved != 4 || after.SegmentsFreed == 0 || after.LastProgress.IsZero() || after.Blocked == "" || len(store.dirty) != 0 {
+					t.Fatal("protected tip or unfinished cleanup", after)
+				}
+				check(t, must(store.Restore()).Audit())
+				return
+			}
+		}
+		t.Fatal("pruning did not settle")
+	})
+	t.Run("fork during pruning", func(t *testing.T) {
+		store := openHistory(t, 5)
+		if !must(store.pruneStep(1, true)) {
+			t.Fatal("missing continuation")
+		}
+		check(t, store.Activate(views[5].Tip(), views[3]))
+		var b block.Block
+		check(t, b.UnmarshalBinary(frames[4]))
+		check(t, store.Save(&b, views[4], views[5]))
+		check(t, store.prune(1, nil))
+		for _, view := range views[3:] {
+			if len(must(store.Block(view.Tip()))) == 0 {
+				t.Fatal("lost protected history")
+			}
+		}
+		if store.PruneStats().Blocked == "" {
+			t.Fatal("missing protection diagnostic")
+		}
+		check(t, store.Resolve(b.Hash))
+		check(t, store.prune(1, nil))
+		if _, err := store.Block(b.Hash); !errors.Is(err, ErrMissing) {
+			t.Fatal("resolved branch retained", err)
+		}
+		check(t, must(store.Restore()).Audit())
+	})
 	if s.Earliest() != 0 {
 		t.Fatal("initial suffix")
 	}
@@ -115,13 +207,15 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 		}
 		return false
 	}))
-	if !moved {
+	if !moved || s.PruneStats().ReferencesMoved == 0 || s.cursor == nil {
 		t.Fatal("no surviving record moved")
 	}
 	check(t, s.Close())
 	s = must(Open(c, net))
+	check(t, must(s.Restore()).Audit())
 	for id, r := range s.live {
-		if len(must(s.Block(id))) == 0 {
+		raw := must(s.Block(id))
+		if len(raw) == 0 || r.height > 0 && !bytes.Equal(raw, frames[r.height-1]) {
 			t.Fatal("body lost after move")
 		}
 		if len(r.undo) > 0 && len(must(s.Undo(id))) == 0 {

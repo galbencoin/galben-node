@@ -44,6 +44,10 @@ type Ledger struct {
 	replays, rollbacks atomic.Uint64
 	stop, done         chan struct{}
 	closed, dirty      bool
+	pruneSince         time.Time
+	prunedRevision     uint64
+	interruptions      uint64
+	deferrals          int
 	fetchFrame         func(state.Hash) ([]byte, func(), error)
 	issues             map[string]error
 	detached           []detachedBlock
@@ -109,44 +113,87 @@ func Open(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, 
 	return l, nil
 }
 
+const (
+	pruneDelay     = 25 * time.Millisecond
+	pruneDeferrals = 3
+)
+
 func (l *Ledger) background() {
 	defer close(l.done)
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
 	for {
 		select {
 		case <-l.stop:
 			return
-		case <-tick.C:
-			l.maintain()
+		case <-timer.C:
+			delay := time.Second
+			if l.maintain() {
+				delay = pruneDelay
+			}
+			timer.Reset(delay)
 		}
 	}
 }
 
-func (l *Ledger) maintain() {
-	if l.busy.Load() != 0 || !l.mu.TryLock() {
-		return
+type PruneStats struct {
+	disk.PruneStats
+	PendingAge    time.Duration
+	Interruptions uint64
+}
+
+func (l *Ledger) PruneStats() PruneStats {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	stats := PruneStats{PruneStats: l.db.PruneStats(), Interruptions: l.interruptions}
+	if !l.pruneSince.IsZero() {
+		stats.PendingAge = time.Since(l.pruneSince)
 	}
+	return stats
+}
+
+// Each call releases both locks before scheduling the next unit. After
+// repeated deferrals, queue one writer even under continuous foreground use.
+func (l *Ledger) maintain() bool {
+	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
-		return
+		return false
 	}
-	if !l.dirty {
-		return
+	revision := l.db.PruneRevision()
+	if !l.dirty && revision == l.prunedRevision {
+		return false
 	}
-	interrupted := false
-	busy := func() bool { interrupted = interrupted || l.busy.Load() != 0; return interrupted }
-	if err := l.db.Prune(busy); err != nil {
-		if errors.Is(err, disk.ErrBusy) {
-			return
-		}
+	if l.pruneSince.IsZero() {
+		l.pruneSince = time.Now()
+	}
+	l.dirty = true
+	reserved := l.deferrals >= pruneDeferrals
+	if !reserved && l.busy.Load() != 0 {
+		l.deferrals++
+		l.interruptions++
+		return true
+	}
+	more, err := l.db.PruneStep(reserved)
+	if errors.Is(err, disk.ErrBusy) {
+		l.deferrals++
+		l.interruptions++
+		return true
+	}
+	l.deferrals = 0
+	if err != nil {
 		l.issues["prune"] = err
-		return
+		return false
 	}
-	if !interrupted {
-		delete(l.issues, "prune")
+	delete(l.issues, "prune")
+	l.dirty = more
+	if !more {
+		l.prunedRevision = revision
+		if l.db.PruneStats().Blocked == "" {
+			l.pruneSince = time.Time{}
+		}
 	}
-	l.dirty = interrupted
+	return more
 }
 
 func (l *Ledger) MaintenanceError() error {

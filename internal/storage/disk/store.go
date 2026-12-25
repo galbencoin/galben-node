@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cockroachdb/pebble/v2"
 
@@ -76,6 +77,12 @@ func decode(raw []byte) (Record, error) {
 }
 
 type Store struct {
+	cursor                    *pruneCursor
+	stats                     PruneStats
+	revision                  atomic.Uint64
+	forkRevision              uint64
+	blockedLimit              uint64
+	blockedRevision           uint64
 	segmentKnown, segmentSide bool
 	mu                        sync.RWMutex
 	db                        *pebble.DB
@@ -396,6 +403,10 @@ func (s *Store) Close() error {
 	if s.db == nil {
 		return nil
 	}
+	if s.cursor != nil {
+		s.cursor.stop()
+		s.cursor = nil
+	}
 	err := s.db.Close()
 	s.db = nil
 	return err
@@ -511,7 +522,11 @@ func (s *Store) Stage(b *block.Block, parent, next *state.View, complete bool) e
 	}
 	if intent {
 		s.intents[b.Hash] = s.sequence
+		if s.cursor != nil && s.cursor.added != nil {
+			s.cursor.added[b.Hash] = true
+		}
 	}
+	s.revision.Add(1)
 	s.track(b.Hash, r)
 	if r.Header.Height != 0 {
 		s.used += r.Size() - oldSize
@@ -550,6 +565,10 @@ func (s *Store) Resolve(id Hash) error {
 		return err
 	}
 	delete(s.intents, id)
+	if s.cursor != nil {
+		delete(s.cursor.added, id)
+	}
+	s.revision.Add(1)
 	return nil
 }
 
