@@ -34,3 +34,7 @@ vendor/
 # .idea/
 # .vscode/
 .history/
+
+# Galben
+internal/bootstrap
+galben-genesis
