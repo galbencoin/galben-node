@@ -282,3 +282,107 @@ func TestPendingDoesNotSuppressStatus(t *testing.T) {
 		t.Fatal(used, duplicate)
 	}
 }
+
+func TestTipRetry(t *testing.T) {
+	now := time.Now()
+	id := p2p.Hash{1}
+	base := p2p.Hash{2}
+	r := remote{id: "source", status: p2p.Status{Tip: id}, changed: now}
+	record := tipRecord{Progress: Progress{Target: id}, base: base, checked: now, expires: now.Add(tipLifetime)}
+	for _, delay := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second} {
+		record.failed(now, ErrNoSource)
+		now = now.Add(delay)
+		if !record.reusable(now.Add(-time.Nanosecond), base, []remote{r}) || record.reusable(now, base, []remote{r}) {
+			t.Fatal("retry boundary", delay)
+		}
+	}
+	other := remote{id: "other", status: r.status, changed: now.Add(-time.Millisecond)}
+	if record.reusable(now.Add(-time.Millisecond), base, []remote{r, other}) {
+		t.Fatal("new source did not wake retry")
+	}
+	record.Err, record.NextRetry = nil, time.Time{}
+	if !record.reusable(now, base, nil) || record.reusable(record.expires, base, nil) || record.reusable(now, id, nil) {
+		t.Fatal("comparison cache lifetime or base")
+	}
+}
+
+func TestPartialCoverage(t *testing.T) {
+	key := must(identity.GenerateKey())
+	g := must(genesis.CreateGenesisBlock(block.ChainID{1}, 0, key))
+	var local, remoteClock atomic.Uint64
+	a, b := node(t, g, &local), node(t, g, &remoteClock)
+	extend := func(n *Service, clock *atomic.Uint64, k *identity.PrivateKey) []byte {
+		raw := mine(t, n, k)
+		clock.Add(300)
+		if err := n.Ledger.Process(); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	extend(a, &local, key)
+	extend(a, &local, key)
+	base := a.Ledger.NetworkStatus()
+	other := must(identity.GenerateKey())
+	one := extend(b, &remoteClock, other)
+	claim := b.Ledger.NetworkStatus()
+	claim.Work[0] = 255
+
+	// Drive a separate worker without the periodic loop. The third peer
+	// advertises a real branch but has no connection to serve its data.
+	s := &Service{ctx: a.ctx, Ledger: a.Ledger, host: a.host, cfg: a.cfg, net: a.net, peers: map[peer.ID]remote{}}
+	s.cfg.MempoolSync = false
+	defer s.wg.Wait()
+	for _, id := range []peer.ID{"local-a", "local-b"} {
+		s.peers[id] = remote{id: id, status: base}
+	}
+	id := b.host.ID()
+	s.peers[id] = remote{id: id, status: claim, changed: time.Now()}
+	s.synchronize()
+	p := s.Progress()
+	if s.State() != PartialCoverage || p.State != Announced || p.Target != claim.Tip || p.Dependency != claim.Tip || p.Err == nil || p.NextRetry.IsZero() || p.LocalHeight != 2 {
+		t.Fatal(s.State(), p)
+	}
+	if len(p.Sources) != 1 || p.Sources[0] != id || a.Ledger.View().Tip() != base.Tip {
+		t.Fatal("unexpected source or active tip")
+	}
+	p.Sources[0] = "changed"
+	if s.TipProgress()[claim.Tip].Sources[0] != id {
+		t.Fatal("mutable diagnostics")
+	}
+	s.synchronize()
+	if !s.Progress().NextRetry.Equal(p.NextRetry) {
+		t.Fatal("retry before deadline")
+	}
+
+	for i := 1; i <= 3; i++ {
+		raw := one
+		if i > 1 {
+			raw = extend(b, &remoteClock, other)
+		}
+		local.Store(max(local.Load(), remoteClock.Load()))
+		if err := a.Ledger.Adopt([][]byte{raw}); err != nil {
+			t.Fatal(err)
+		}
+		status := b.Ledger.NetworkStatus()
+		s.peers[id] = remote{id: id, status: status, changed: time.Now()}
+		s.synchronize()
+		if i < 3 {
+			d := s.TipProgress()[status.Tip]
+			if s.State() != Synced || d.State != NotBetter || d.ValidatedHeight != uint64(i) || d.Err != nil || a.Ledger.View().Tip() != base.Tip {
+				t.Fatal(i, d)
+			}
+		} else if a.Ledger.View().Tip() != status.Tip || s.State() != Synced {
+			t.Fatal("validated winner not selected")
+		}
+	}
+	mine(t, a, key)
+	s.synchronize()
+	if s.State() != SyncingBlocks {
+		t.Fatal("local activation lost")
+	}
+	clear(s.peers)
+	s.synchronize()
+	if s.State() != Offline || len(s.TipProgress()) != 0 || s.Progress().Err != nil {
+		t.Fatal("stale offline state")
+	}
+}

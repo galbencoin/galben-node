@@ -19,6 +19,15 @@ var ErrDeferred = errors.New("block not yet eligible for activation")
 // ErrHistoryPending means that a pruned body needs an external source.
 var ErrHistoryPending = errors.New("historical body awaiting a source")
 
+// DependencyError identifies the missing record or body during replay.
+type DependencyError struct {
+	ID  state.Hash
+	Err error
+}
+
+func (e *DependencyError) Error() string { return e.Err.Error() }
+func (e *DependencyError) Unwrap() error { return e.Err }
+
 // SetFetcher transfers ownership of a transport permit with each frame.
 func (l *Ledger) SetFetcher(fetch func(state.Hash) ([]byte, func(), error)) {
 	l.mu.Lock()
@@ -43,7 +52,7 @@ func (l *Ledger) body(id state.Hash) ([]byte, func(), error) {
 			raw, err = l.fetch(id)
 		}
 		if err != nil {
-			return nil, nil, fmt.Errorf("%w: %w: %x: %w", state.ErrContext, ErrHistoryPending, id, err)
+			return nil, nil, &DependencyError{id, fmt.Errorf("%w: %w: %x: %w", state.ErrContext, ErrHistoryPending, id, err)}
 		}
 	}
 	if err != nil {
@@ -148,7 +157,7 @@ func (l *Ledger) resolve(base *state.View, id state.Hash, save bool) (*state.Vie
 	for {
 		r, err := l.db.Record(id)
 		if errors.Is(err, disk.ErrMissing) {
-			return nil, 0, fmt.Errorf("%w: %x", state.ErrContext, id)
+			return nil, 0, &DependencyError{id, fmt.Errorf("%w: %x", state.ErrContext, id)}
 		}
 		if err != nil {
 			return nil, 0, err
@@ -451,23 +460,37 @@ func (c *Branch) Adopt(frames [][]byte) error {
 	return nil
 }
 
+// Comparison describes the locally validated record, even if activation fails.
+type Comparison struct {
+	Height uint64
+	Known  bool
+	Better bool
+}
+
 // Compare uses only locally validated work. A stored header is not a decision.
 func (l *Ledger) Compare(id state.Hash) error {
+	_, err := l.CompareTip(id)
+	return err
+}
+
+func (l *Ledger) CompareTip(id state.Hash) (Comparison, error) {
 	l.busy.Add(1)
 	defer l.busy.Add(-1)
 	base := l.View()
 	rec, err := l.db.Record(id)
 	if err != nil {
-		return err
+		return Comparison{}, err
 	}
-	if !chain.Better(chain.Rank{Work: rec.AccumulatedWork(), Height: rec.Header.Height}, rank(base, true)) {
-		return l.db.Resolve(id)
+	candidate := chain.Rank{Work: rec.AccumulatedWork(), Height: rec.Header.Height}
+	c := Comparison{Height: rec.Header.Height, Known: true, Better: chain.Better(candidate, rank(base, true))}
+	if !c.Better {
+		return c, l.db.Resolve(id)
 	}
 	v, fork, err := l.resolve(base, id, true)
 	if err != nil {
-		return err
+		return c, err
 	}
-	return l.publish(base, v, fork)
+	return c, l.publish(base, v, fork)
 }
 
 func (l *Ledger) recoverPending() error {

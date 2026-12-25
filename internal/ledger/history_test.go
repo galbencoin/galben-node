@@ -82,6 +82,11 @@ func TestPrunedCommonHistory(t *testing.T) {
 	if l.View().Tip() != base.Tip() || !l.HasPendingActivation() || !errors.Is(l.Process(), state.ErrContext) {
 		t.Fatal("missing history treated as resolved")
 	}
+	comparison, err := l.CompareTip(parent.Tip())
+	var dependency *DependencyError
+	if !comparison.Better || comparison.Height != parent.Height() || !errors.As(err, &dependency) || bodies[dependency.ID] == nil || l.View().Tip() != base.Tip() {
+		t.Fatal("missing validated branch dependency", comparison, err)
+	}
 	online = true
 	check(t, l.Process())
 	if l.View().Tip() != parent.Tip() || l.HasPendingActivation() || !bytes.Equal(l.View().Metadata(), parent.Metadata()) {

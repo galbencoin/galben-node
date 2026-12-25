@@ -45,6 +45,9 @@ func (l *Ledger) CheckTransaction(tx transaction.Transaction) validation.Result 
 	return l.validator.ValidateTransaction(l.View(), tx, l.now())
 }
 
-func (l *Ledger) HasPendingActivation() bool { return l.db.HasPending() }
+func (l *Ledger) HasPendingActivation() bool {
+	ready, _, _ := l.queue.Stats()
+	return ready != 0 || l.db.HasPending()
+}
 
 func (l *Ledger) MatchBatch(keys []p2p.Short) [][]byte { return l.pool.MatchBatch(keys) }

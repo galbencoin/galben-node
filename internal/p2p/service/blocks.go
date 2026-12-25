@@ -40,12 +40,45 @@ func (s *Service) sources(first peer.ID) []peer.ID {
 
 // The ledger holds the permit until validation or reinsertion finishes.
 func (s *Service) fetch(id p2p.Hash) ([]byte, func(), error) {
-	f, e := s.full(s.ctx, id, s.sources(""))
+	log := &sourceLog{seen: make(map[peer.ID]bool)}
+	f, e := s.full(context.WithValue(s.ctx, sourceKey{}, log), id, s.sources(""))
 	if e != nil {
-		return nil, nil, e
+		return nil, nil, &fetchError{e, log.ids}
 	}
 	return f.raw, f.release, nil
 }
+
+type fetchError struct {
+	error
+	sources []peer.ID
+}
+
+func (e *fetchError) Unwrap() error { return e.error }
+
+type sourceKey struct{}
+
+type sourceLog struct {
+	mu   sync.Mutex
+	seen map[peer.ID]bool
+	ids  []peer.ID
+}
+
+func (l *sourceLog) add(id peer.ID) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.seen[id] {
+		l.seen[id] = true
+		l.ids = append(l.ids, id)
+	}
+}
+
+func (s *Service) blockRequest(ctx context.Context, id peer.ID, k byte, b []byte) ([]byte, func(), error) {
+	if log, ok := ctx.Value(sourceKey{}).(*sourceLog); ok {
+		log.add(id)
+	}
+	return s.host.Request(ctx, id, k, b)
+}
+
 func (s *Service) full(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame, error) {
 	if ctx.Err() != nil {
 		return frame{}, ctx.Err()
@@ -61,7 +94,7 @@ func (s *Service) full(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame, 
 		case <-ctx.Done():
 			return frame{}, ctx.Err()
 		}
-		raw, free, e := s.host.Request(ctx, src, p2p.MessageGetBlock, id[:])
+		raw, free, e := s.blockRequest(ctx, src, p2p.MessageGetBlock, id[:])
 		<-s.downloads
 		if e != nil {
 			last = e
@@ -85,7 +118,7 @@ func (s *Service) precheck(b *block.Block) bool {
 	return (h.Height != 1 || h.PreviousBlockHash == s.net.GenesisBlockHash) && b.CheckPreliminaryPoW(s.net.Consensus) == nil && identity.Verify(h.PublicKey, append(s.net.ChainID[:], b.Hash[:]...), identity.BlockContext, b.Signature) == nil
 }
 func (s *Service) fill(ctx context.Context, c *compact.Candidate, list []compact.Entry, ids []peer.ID) bool {
-	return fillPages(ctx, c, list, ids, s.host.Request, s.host.Fault)
+	return fillPages(ctx, c, list, ids, s.blockRequest, s.host.Fault)
 }
 
 func fillPages(ctx context.Context, c *compact.Candidate, list []compact.Entry, ids []peer.ID, request func(context.Context, peer.ID, byte, []byte) ([]byte, func(), error), fault func(peer.ID, int)) bool {
@@ -193,7 +226,7 @@ func (s *Service) reconstruct(ctx context.Context, c *compact.Candidate, ids []p
 }
 func (s *Service) recent(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame, error) {
 	if len(ids) > 0 && id != s.net.GenesisBlockHash {
-		b, free, e := s.host.Request(ctx, ids[0], p2p.MessageGetCompactBlock, id[:])
+		b, free, e := s.blockRequest(ctx, ids[0], p2p.MessageGetCompactBlock, id[:])
 		if e == nil {
 			c, e := compact.Decode(b)
 			if e == nil && c.Block.Hash == id && s.precheck(&c.Block) {

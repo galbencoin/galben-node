@@ -30,12 +30,13 @@ import (
 type State string
 
 const (
-	Offline        State = "Offline"
-	Discovering    State = "Discovering"
-	SyncingHeaders State = "SyncingHeaders"
-	SyncingBlocks  State = "SyncingBlocks"
-	Synced         State = "Synced"
-	Stopping       State = "Stopping"
+	Offline         State = "Offline"
+	Discovering     State = "Discovering"
+	SyncingHeaders  State = "SyncingHeaders"
+	SyncingBlocks   State = "SyncingBlocks"
+	PartialCoverage State = "PartialCoverage"
+	Synced          State = "Synced"
+	Stopping        State = "Stopping"
 )
 
 type remote struct {
@@ -43,22 +44,52 @@ type remote struct {
 	status   p2p.Status
 	failures int
 	latency  time.Duration
+	changed  time.Time
 }
+
+type TipState string
+
+const (
+	Announced     TipState = "Announced"
+	NotBetter     TipState = "NotBetter"
+	BetterPending TipState = "BetterPending"
+)
 
 // Progress is a local diagnostic. TargetHeight is a peer claim.
 type Progress struct {
 	Target, Dependency            p2p.Hash
 	TargetHeight, ValidatedHeight uint64
 	Err                           error
+	State                         TipState
+	Sources                       []peer.ID
+	NextRetry                     time.Time
+	LocalHeight                   uint64
 }
 
 func (s *Service) Progress() Progress {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.progress
+	return s.progress.copy()
+}
+
+func (p Progress) copy() Progress {
+	p.Sources = append([]peer.ID(nil), p.Sources...)
+	return p
+}
+
+// TipProgress returns diagnostics for distinct remote alternatives.
+func (s *Service) TipProgress() map[p2p.Hash]Progress {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[p2p.Hash]Progress, len(s.tips))
+	for id, t := range s.tips {
+		out[id] = t.Progress.copy()
+	}
+	return out
 }
 
 type Service struct {
+	tips                                             map[p2p.Hash]tipRecord
 	progress                                         Progress
 	reconstructions                                  chan struct{}
 	Ledger                                           *ledger.Ledger
@@ -190,9 +221,11 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 			if len(n.ConnsToPeer(c.RemotePeer())) == 0 {
 				s.mu.Lock()
 				delete(s.peers, c.RemotePeer())
+				s.signal()
 				if len(s.peers) == 0 && !s.closed {
 					s.phase = Offline
 					s.progress = Progress{}
+					s.tips = nil
 					s.lastPool = time.Time{}
 				}
 				s.mu.Unlock()
@@ -257,6 +290,7 @@ func (s *Service) set(st State) {
 		}
 		s.phase = st
 		if st == Offline {
+			s.tips = nil
 			s.progress = Progress{}
 		}
 	}
@@ -284,8 +318,11 @@ func (s *Service) register(id peer.ID, st p2p.Status) bool {
 	}
 	r := s.peers[id]
 	r.id = id
-	if r.status.Tip != st.Tip {
-		s.phase = SyncingHeaders
+	if r.status.Tip != st.Tip || r.status.Earliest > st.Earliest || r.status.Height < st.Height {
+		r.changed = time.Now()
+		if s.phase != SyncingBlocks {
+			s.phase = SyncingHeaders
+		}
 	}
 	r.status = st
 	s.peers[id] = r
@@ -354,6 +391,7 @@ func (s *Service) loop() {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	previous := s.Ledger.View().Tip()
+	activation := s.Ledger.HasPendingActivation()
 	dial := func() {
 		if s.dialing.CompareAndSwap(false, true) {
 			s.run(func() { defer s.dialing.Store(false); s.book.Dial(s.ctx, s.host.Host, s.cfg.MaxOutbound) })
@@ -399,6 +437,11 @@ func (s *Service) loop() {
 			})
 		}
 		current := s.Ledger.View().Tip()
+		pending := s.Ledger.HasPendingActivation()
+		if previous != current || activation != pending || s.retryDue(time.Now()) {
+			s.signal()
+		}
+		activation = pending
 		if (i+1)%30 == 0 || previous != current {
 			for _, id := range s.host.Network().Peers() {
 				if (i+1)%30 == 0 {

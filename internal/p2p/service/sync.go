@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/ledger"
@@ -13,79 +14,217 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
+const tipLifetime = 15 * time.Minute
+
+type tipRecord struct {
+	Progress
+	base             p2p.Hash
+	checked, expires time.Time
+	delay            time.Duration
+}
+
+func (t tipRecord) due(now time.Time) bool {
+	return !now.Before(t.expires) || !t.NextRetry.IsZero() && !now.Before(t.NextRetry)
+}
+
+func (s *Service) retryDue(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range s.tips {
+		if t.due(now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (t tipRecord) reusable(now time.Time, base p2p.Hash, list []remote) bool {
+	if t.checked.IsZero() || t.base != base || t.due(now) {
+		return false
+	}
+	if t.Err != nil {
+		for _, r := range list {
+			if !r.changed.After(t.checked) {
+				continue
+			}
+			canServe := r.status.Earliest <= t.TargetHeight && r.status.Height >= t.TargetHeight
+			if r.status.Tip == t.Target || t.State == BetterPending || t.Dependency != t.Target || canServe {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (t *tipRecord) failed(now time.Time, err error) {
+	t.Err = err
+	var fetch *fetchError
+	if errors.As(err, &fetch) {
+		log := sourceLog{seen: make(map[peer.ID]bool)}
+		for _, id := range t.Sources {
+			log.add(id)
+		}
+		for _, id := range fetch.sources {
+			log.add(id)
+		}
+		t.Sources = log.ids
+	}
+	var missing *ledger.DependencyError
+	if errors.As(err, &missing) {
+		t.Dependency = missing.ID
+	}
+	if t.Dependency == (p2p.Hash{}) {
+		t.Dependency = t.Target
+	}
+	t.delay = min(time.Minute, max(time.Second, 2*t.delay))
+	t.NextRetry = now.Add(t.delay)
+}
+
+// Keep one record per connected tip. Only local comparison can establish
+// that an alternative needs activation, regardless of advertised work.
 func (s *Service) synchronize() {
+	start := time.Now()
 	list := s.ranked()
 	if len(list) == 0 {
-		s.set(Offline)
+		s.mu.Lock()
+		if !s.closed && len(s.peers) == 0 {
+			s.phase, s.progress, s.tips = Offline, Progress{}, nil
+		}
+		s.mu.Unlock()
 		return
 	}
-	// Compare distinct tips, even when reported height and work are equal.
-	visited := map[p2p.Hash]bool{}
-	unresolved := map[p2p.Hash]bool{}
+	s.mu.Lock()
+	old := s.tips
+	s.mu.Unlock()
+	base := s.Ledger.View()
+	next := make(map[p2p.Hash]tipRecord)
 	for _, r := range list {
 		if s.ctx.Err() != nil {
 			return
 		}
-		if visited[r.status.Tip] || s.Ledger.View().Tip() == r.status.Tip {
+		id := r.status.Tip
+		if _, seen := next[id]; seen || id == s.Ledger.View().Tip() {
 			continue
 		}
-		s.mu.Lock()
-		s.progress = Progress{Target: r.status.Tip, TargetHeight: r.status.Height, Dependency: r.status.Tip}
-		s.mu.Unlock()
-		err := s.Ledger.Compare(r.status.Tip)
-		if err == nil || errors.Is(err, disk.ErrMissing) && s.follow(r, list) {
-			visited[r.status.Tip] = true
-		} else {
-			unresolved[r.status.Tip] = true
-			s.mu.Lock()
-			if s.progress.Err == nil {
-				s.progress.Err = err
-			}
-			s.mu.Unlock()
+		t := old[id]
+		if !start.Before(t.expires) {
+			t = tipRecord{expires: start.Add(tipLifetime)}
 		}
-	}
-	base := s.Ledger.View()
-	if s.Ledger.HasPendingActivation() {
-		s.set(SyncingBlocks)
-		return
-	}
-	for _, p := range s.ranked() {
-		if p.status.Tip == base.Tip() {
-			continue
+		if !t.reusable(start, base.Tip(), list) {
+			t.base, t.checked = base.Tip(), start
+			s.checkTip(&t, r, list)
 		}
-		if !visited[p.status.Tip] || s.Ledger.Compare(p.status.Tip) != nil {
-			s.set(SyncingHeaders)
-			if !unresolved[p.status.Tip] {
-				s.signal()
-			}
-			return
-		}
+		next[id] = t
 	}
-	if s.Ledger.View() != base || s.Ledger.HasPendingActivation() {
-		s.set(SyncingHeaders)
-		s.signal()
-		return
-	}
+	current := s.Ledger.View()
+	active := current.Tip()
+	delete(next, active)
 	s.mu.Lock()
-	if !s.closed && len(s.peers) > 0 {
-		s.phase = Synced
-		for _, p := range s.peers {
-			if p.status.Tip != base.Tip() && !visited[p.status.Tip] {
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if len(s.peers) == 0 {
+		s.phase, s.progress, s.tips = Offline, Progress{}, nil
+		s.mu.Unlock()
+		return
+	}
+	s.tips = make(map[p2p.Hash]tipRecord)
+	s.phase = Synced
+	s.progress = Progress{ValidatedHeight: current.Height(), LocalHeight: current.Height()}
+	var matched []remote
+	for _, p := range s.peers {
+		id := p.status.Tip
+		if id == active {
+			matched = append(matched, p)
+			continue
+		}
+		t, ok := next[id]
+		if !ok {
+			s.signal()
+			t = tipRecord{Progress: Progress{State: Announced, Target: id, TargetHeight: p.status.Height, Dependency: id}}
+			if s.phase == Synced {
 				s.phase = SyncingHeaders
-				break
+			}
+		}
+		t.LocalHeight = current.Height()
+		s.tips[id] = t
+		if t.Err != nil && (s.progress.Err == nil || t.State == BetterPending) {
+			s.progress = t.Progress
+			s.phase = PartialCoverage
+			if t.State == BetterPending {
+				s.phase = SyncingBlocks
 			}
 		}
 	}
-	synced := s.phase == Synced
-	if synced {
-		s.progress = Progress{ValidatedHeight: base.Height()}
+	if current != base || s.Ledger.View() != current {
+		s.signal()
+		if s.phase != SyncingBlocks {
+			s.phase = SyncingHeaders
+		}
 	}
+	if s.Ledger.HasPendingActivation() {
+		s.phase = SyncingBlocks
+	}
+	phase := s.phase
 	s.mu.Unlock()
-	if synced {
+	if phase == PartialCoverage {
+		list = matched
+	}
+	if s.cfg.MempoolSync && (phase == Synced || phase == PartialCoverage) && len(list) != 0 {
 		s.run(func() { s.syncPool(list) })
 	}
 }
-func (s *Service) follow(r remote, list []remote) bool {
+
+func (s *Service) checkTip(t *tipRecord, r remote, list []remote) {
+	id := r.status.Tip
+	t.Progress = Progress{Target: id, TargetHeight: r.status.Height, ValidatedHeight: t.ValidatedHeight, Dependency: id, State: Announced, LocalHeight: s.Ledger.View().Height()}
+	s.reportTip(t.Progress)
+	c, err := s.Ledger.CompareTip(id)
+	if errors.Is(err, disk.ErrMissing) && !c.Known {
+		log := &sourceLog{seen: make(map[peer.ID]bool)}
+		ctx := context.WithValue(s.ctx, sourceKey{}, log)
+		for _, src := range list {
+			if src.status.Tip != id {
+				continue
+			}
+			t.TargetHeight = src.status.Height
+			err = s.follow(ctx, src, list, &t.Progress)
+			if err == nil || s.ctx.Err() != nil {
+				break
+			}
+		}
+		t.Sources = log.ids
+		// Adoption may have stored a validated tip before publication failed.
+		result, compareErr := s.Ledger.CompareTip(id)
+		if !errors.Is(compareErr, disk.ErrMissing) || result.Known {
+			c, err = result, compareErr
+		} else if err == nil {
+			err = compareErr
+		}
+	}
+	t.ValidatedHeight = max(t.ValidatedHeight, c.Height)
+	if err != nil {
+		if c.Better {
+			t.State = BetterPending
+		} else if c.Known {
+			t.State = NotBetter
+		}
+		t.failed(time.Now(), err)
+		return
+	}
+	t.State, t.Dependency, t.delay = NotBetter, p2p.Hash{}, 0
+}
+
+func (s *Service) reportTip(p Progress) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed && len(s.peers) != 0 {
+		s.progress = p
+	}
+}
+
+func (s *Service) follow(ctx context.Context, r remote, list []remote, progress *Progress) error {
 	cursor := s.Ledger.Branch()
 	var last p2p.Hash
 	var height uint64
@@ -94,9 +233,9 @@ func (s *Service) follow(r remote, list []remote) bool {
 		current, ok := s.peers[r.id]
 		s.mu.Unlock()
 		if !ok || current.status.Tip != r.status.Tip {
-			return false
+			return ErrNoSource
 		}
-		s.set(SyncingHeaders)
+		progress.Dependency = r.status.Tip
 		loc := chainsync.Locator(s.Ledger.View(), s.cfg.MaxPendingHeaders)
 		if last != (p2p.Hash{}) {
 			loc.Hashes = []p2p.Hash{last, s.net.GenesisBlockHash}
@@ -106,47 +245,51 @@ func (s *Service) follow(r remote, list []remote) bool {
 		for _, id := range loc.Hashes {
 			rec, e := s.Ledger.Record(id)
 			if e != nil {
-				return false
+				progress.Dependency = id
+				return e
 			}
 			anchors[id] = rec.Header.Height
 		}
-		raw, free, e := s.host.Request(s.ctx, r.id, p2p.MessageGetHeaders, loc.Bytes())
+		raw, free, e := s.blockRequest(ctx, r.id, p2p.MessageGetHeaders, loc.Bytes())
 		if e != nil {
-			return false
+			return e
 		}
 		headers, e := p2p.ParseHeaders(raw, loc.Max)
 		free()
 		if e != nil {
 			s.host.Fault(r.id, 30)
-			return false
+			return p2p.ErrInvalid
 		}
 		if len(headers) == 0 {
-			return false
+			return ErrNoSource
 		}
 		hashes, e := chainsync.Check(headers, anchors, s.net.GenesisBlockHash)
 		if e != nil || headers[len(headers)-1].Height > r.status.Height {
 			s.host.Fault(r.id, 30)
-			return false
+			return p2p.ErrInvalid
 		}
 		if height != 0 && headers[0].PreviousBlockHash != last {
-			return false
+			return ErrNoSource
 		}
 		s.set(SyncingBlocks)
-		if !s.download(cursor, r, list, headers, hashes) {
-			return false
+		if err := s.download(ctx, cursor, r, list, headers, hashes, progress); err != nil {
+			return err
 		}
 		last = hashes[len(hashes)-1]
 		height = headers[len(headers)-1].Height
 		if last == r.status.Tip {
-			return height == r.status.Height
+			if height != r.status.Height {
+				return p2p.ErrInvalid
+			}
+			return nil
 		}
 		if len(headers) < int(loc.Max) {
-			return false
+			return ErrNoSource
 		}
 	}
-	return false
+	return ErrNoSource
 }
-func (s *Service) download(cursor *ledger.Branch, r remote, list []remote, headers []block.Header, hashes []p2p.Hash) bool {
+func (s *Service) download(ctx context.Context, cursor *ledger.Branch, r remote, list []remote, headers []block.Header, hashes []p2p.Hash, progress *Progress) error {
 	parallel := min(s.cfg.MaxConcurrentBlockDownloads, s.cfg.MaxSyncPeers, max(1, s.cfg.MemoryMiB/272))
 	for offset := 0; offset < len(hashes); {
 		n := min(parallel, len(hashes)-offset)
@@ -176,26 +319,25 @@ func (s *Service) download(cursor *ledger.Branch, r remote, list []remote, heade
 			go func() {
 				defer wg.Done()
 				if r.status.Height-h < 6 {
-					frames[j], failures[j] = s.recent(s.ctx, id, sources)
+					frames[j], failures[j] = s.recent(ctx, id, sources)
 				} else {
-					frames[j], failures[j] = s.full(s.ctx, id, sources)
+					frames[j], failures[j] = s.full(ctx, id, sources)
 				}
 			}()
 		}
 		wg.Wait()
-		ok := true
+		var failure error
 		for i, f := range frames {
 			frames[i] = frame{}
-			if !ok {
+			if failure != nil {
 				if f.release != nil {
 					f.release()
 				}
 				continue
 			}
 			id := hashes[offset+i]
-			s.mu.Lock()
-			s.progress.Dependency = id
-			s.mu.Unlock()
+			progress.Dependency = id
+			s.reportTip(*progress)
 			err := failures[i]
 			if err == nil {
 				err = s.ctx.Err()
@@ -203,25 +345,23 @@ func (s *Service) download(cursor *ledger.Branch, r remote, list []remote, heade
 			if err == nil {
 				err = cursor.Adopt([][]byte{f.raw})
 			}
-			s.mu.Lock()
 			if err != nil {
-				ok = false
-				s.progress.Err = err
+				failure = err
 			} else {
-				s.progress.ValidatedHeight = headers[offset+i].Height
-				s.progress.Dependency = p2p.Hash{}
+				progress.ValidatedHeight = max(progress.ValidatedHeight, headers[offset+i].Height)
+				progress.Dependency = p2p.Hash{}
+				s.reportTip(*progress)
 			}
-			s.mu.Unlock()
 			if f.release != nil {
 				f.release()
 			}
 		}
-		if !ok {
-			return false
+		if failure != nil {
+			return failure
 		}
 		offset += n
 	}
-	return true
+	return nil
 }
 
 // Retain a bounded window of parents. Long gaps use normal header sync.
