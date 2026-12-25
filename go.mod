@@ -21,7 +21,7 @@ require (
 	galben.org/node/internal/poas/asr v0.0.0-20261225223926-9b845082b6b0 // indirect
 	galben.org/node/internal/poas/pos v0.0.0-20261225223931-7260b56ef3f8 // indirect
 	galben.org/node/internal/poas/pow v0.0.0-20261225223935-e5cc791ac4d2 // indirect
-	galben.org/node/internal/state v0.0.0-20261225223945-001ff148c528 // indirect
+	galben.org/node/internal/state v0.0.0-20261225224936-7fa865298da7 // indirect
 	galben.org/node/internal/storage v0.0.0-20261225221746-9b455d61cb7f // indirect
 	galben.org/node/internal/storage/blockfile v0.0.0-20261225223952-3606c8a48dfd // indirect
 	galben.org/node/internal/storage/disk v0.0.0-20261225224001-8b7aaff77a73 // indirect

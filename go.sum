@@ -30,6 +30,8 @@ galben.org/node/internal/protocol v0.0.0-20261225223940-87632089a797 h1:FgUOfo7l
 galben.org/node/internal/protocol v0.0.0-20261225223940-87632089a797/go.mod h1:BAHKN5sLTK2FVVUfuRF5D00BFdkRnBbyogUvWzl8qOQ=
 galben.org/node/internal/state v0.0.0-20261225223945-001ff148c528 h1:kTqTY2atkzPYmrxsDWD5bXamjHTuNVnb/Vg23/RwgxU=
 galben.org/node/internal/state v0.0.0-20261225223945-001ff148c528/go.mod h1:WlxQYapFxOBKqgu8A81ANgpSc2CIUUpT8ARdY3ckBB8=
+galben.org/node/internal/state v0.0.0-20261225224936-7fa865298da7 h1:eJaIgoMsG2IS8/IGL2T043+LlWsxO6/cw8a1JyLLMQ4=
+galben.org/node/internal/state v0.0.0-20261225224936-7fa865298da7/go.mod h1:WlxQYapFxOBKqgu8A81ANgpSc2CIUUpT8ARdY3ckBB8=
 galben.org/node/internal/storage v0.0.0-20261225221746-9b455d61cb7f h1:5VQ5YChw/GfI2DoNWBUKPuHNPY2VwqP1txuCE43ShnU=
 galben.org/node/internal/storage v0.0.0-20261225221746-9b455d61cb7f/go.mod h1:D3e4gmlxcgZC/j4TrcI4rrQ30slg0wQhAx/ggfQORkQ=
 galben.org/node/internal/storage/blockfile v0.0.0-20261225223952-3606c8a48dfd h1:e0cNyzD46gXrVcpdGFvWFDfpgoyYL6rhKIulFgJNV0w=
