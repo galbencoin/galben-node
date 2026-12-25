@@ -42,7 +42,7 @@ func (s *Store) Activate(previous Hash, v *state.View) error {
 	if previous != s.tip || v == nil || v.Config() != s.net {
 		return state.ErrParent
 	}
-	if err := s.checkSpace(); err != nil {
+	if err := s.checkSpace(0); err != nil {
 		return err
 	}
 	tip, err := s.record(v.Tip())
@@ -104,11 +104,11 @@ func (s *Store) Activate(previous Hash, v *state.View) error {
 			if batch.Len() < 16<<20 {
 				return nil
 			}
-			if e := s.checkSpace(); e != nil {
+			if e := s.checkSpace(uint64(batch.Len())); e != nil {
 				return e
 			}
 			if e := batch.Commit(pebble.Sync); e != nil {
-				return e
+				return s.writeError(e, uint64(batch.Len()))
 			}
 			batch.Close()
 			batch = s.db.NewBatch()
@@ -150,10 +150,13 @@ func (s *Store) Activate(previous Hash, v *state.View) error {
 	if err = batch.Set([]byte("current"), marker, nil); err != nil {
 		return err
 	}
+	if err = s.checkSpace(uint64(batch.Len())); err != nil {
+		return err
+	}
 	if err = batch.Commit(pebble.Sync); err != nil {
 		current, readErr := s.get([]byte("current"))
 		if readErr != nil || !bytes.Equal(current, marker) {
-			return errors.Join(err, readErr)
+			return errors.Join(s.writeError(err, uint64(batch.Len())), readErr)
 		}
 	}
 	if alternatives != nil {

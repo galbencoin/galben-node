@@ -160,10 +160,17 @@ func (l *Ledger) maintain() bool {
 	if l.closed {
 		return false
 	}
-	revision := l.db.PruneRevision()
-	if !l.dirty && revision == l.prunedRevision {
-		return false
+	if !l.dirty && l.db.PruneRevision() == l.prunedRevision {
+		if err := l.db.CheckPressure(); err != nil {
+			l.issues["prune"] = err
+			l.dirty = true
+			return false
+		}
+		if l.db.PruneRevision() == l.prunedRevision {
+			return false
+		}
 	}
+	revision := l.db.PruneRevision()
 	if l.pruneSince.IsZero() {
 		l.pruneSince = time.Now()
 	}

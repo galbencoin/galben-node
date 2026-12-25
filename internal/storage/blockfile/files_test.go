@@ -50,3 +50,21 @@ func TestSegmentRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAppendSpaceBoundary(t *testing.T) {
+	data := []byte("frame")
+	const reserve = 1024
+	free := uint64(reserve + HeaderSize + len(data) - 1)
+	f, err := OpenWithSpace(t.TempDir(), false, reserve, func(string) (uint64, error) { return free, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.Append(data); !errors.Is(err, ErrSpace) || f.size != 0 {
+		t.Fatal("reserve violated", err)
+	}
+	free++
+	ref, err := f.Append(data)
+	if err != nil || ref.Offset != 0 || ref.End() != free-reserve {
+		t.Fatal("exact fit rejected", ref, err)
+	}
+}

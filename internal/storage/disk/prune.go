@@ -36,10 +36,11 @@ type victim struct {
 
 type victims []victim
 
-func (v victims) Len() int      { return len(v) }
-func (v victims) Swap(i, j int) { v[i], v[j] = v[j], v[i] }
-func (v victims) Less(i, j int) bool {
-	a, b := v[i], v[j]
+func (v victims) Len() int           { return len(v) }
+func (v victims) Swap(i, j int)      { v[i], v[j] = v[j], v[i] }
+func (v victims) Less(i, j int) bool { return v[i].before(v[j]) }
+
+func (a victim) before(b victim) bool {
 	if a.expired != b.expired {
 		return a.expired
 	}
@@ -124,12 +125,20 @@ func (s *Store) pruneStep(limit uint64, reserved bool) (bool, error) {
 	if !s.initialized {
 		return false, nil
 	}
+	if err := s.measureSpace(); err != nil {
+		return false, err
+	}
 	if s.cursor != nil && s.cursor.limit != limit {
 		s.cursor.stop()
 		s.cursor = nil
 	}
 	if s.cursor == nil {
-		if s.stats.Blocked != "" && s.blockedLimit == limit && s.blockedRevision == s.PruneRevision() && len(s.dirty) == 0 {
+		unchanged := s.blockedRevision == s.PruneRevision() && s.blockedLimit == limit
+		if unchanged && s.volume.blockedErr != nil && s.volume.free == s.volume.blockedFree {
+			return false, s.volume.blockedErr
+		}
+		s.volume.blockedErr = nil
+		if unchanged && !s.volume.low && s.stats.Blocked != "" && len(s.dirty) == 0 {
 			return false, nil
 		}
 		c := &pruneCursor{limit: limit, revision: s.PruneRevision()}
@@ -141,10 +150,20 @@ func (s *Store) pruneStep(limit uint64, reserved bool) (bool, error) {
 	}
 	c := s.cursor
 	if _, more := c.next(); more {
-		return true, nil
+		return true, s.measureSpace()
 	}
 	s.cursor = nil
-	more := c.revision != s.PruneRevision() || len(s.dirty) != 0
+	if errors.Is(c.err, blockfile.ErrSpace) {
+		// A change during a suspended scan can expose another reclaimable file.
+		if c.revision != s.PruneRevision() {
+			return true, nil
+		}
+		s.stats.Blocked = c.err.Error()
+		s.blockedLimit, s.blockedRevision = limit, s.PruneRevision()
+		s.volume.blockedFree, s.volume.blockedErr = s.volume.free, c.err
+		return false, c.err
+	}
+	more := c.revision != s.PruneRevision() || len(s.dirty) != 0 || s.volume.low
 	if more || c.err != nil {
 		s.stats.Blocked = ""
 	} else if s.stats.Blocked != "" {
@@ -231,6 +250,9 @@ func (p *prunePins) refresh(s *Store, b *pruneBudget) error {
 }
 
 func (s *Store) prunePass(limit uint64, b *pruneBudget) error {
+	if s.volume.low {
+		return s.reclaim(limit, b)
+	}
 	generation, fork := s.generation, s.forkRevision
 	tip := s.live[s.tip].height
 	var candidates victims
@@ -310,6 +332,9 @@ func (s *Store) prunePass(limit uint64, b *pruneBudget) error {
 		}
 		// Extensions preserve expiry and order. A fork can change both, even
 		// when it reuses the same height-index generation.
+		if s.volume.low {
+			return nil
+		}
 		if generation != s.generation || fork != s.forkRevision {
 			return s.compact(b)
 		}
@@ -413,6 +438,187 @@ func (s *Store) releaseSegment(seg segment, b *pruneBudget) error {
 	return nil
 }
 
+// A physical pass works on one reclaimable segment at a time. Charge the
+// records that must survive before removing any historical references.
+type spacePlan struct {
+	total, protected uint64
+	first            victim
+}
+
+func (s *Store) reclaim(limit uint64, b *pruneBudget) error {
+	start := s.volume.free
+	if len(s.dirty) != 0 {
+		freed := s.stats.SegmentsFreed
+		err := s.compact(b)
+		if err != nil && !errors.Is(err, blockfile.ErrSpace) {
+			return err
+		}
+		if !s.volume.low {
+			return err
+		}
+		if s.volume.free > start {
+			return nil
+		}
+		if s.stats.SegmentsFreed != freed {
+			return s.spaceError("no measured space gain after cleanup", s.volume.needed)
+		}
+	}
+	if limit == 0 {
+		return s.spaceError("archive mode preserves active history", s.volume.needed)
+	}
+	generation, fork := s.generation, s.forkRevision
+	pins := prunePins{pinned: make(map[Hash]bool), retainAfter: ^uint64(0)}
+	if err := pins.refresh(s, b); err != nil {
+		return err
+	}
+	plans := make(map[segment]*spacePlan)
+	for id, r := range s.live {
+		if !b.visit() {
+			return ErrClosed
+		}
+		_, side := s.alternatives[id]
+		keep := id == s.tip || r.height == 0 || pins.pinned[id] || !side && r.height > pins.retainAfter
+		add := func(seg segment, size uint64) {
+			p := plans[seg]
+			if p == nil {
+				p = &spacePlan{}
+				plans[seg] = p
+			}
+			p.total += size
+			if keep {
+				p.protected += size
+			} else if p.first.height == 0 || r.height < p.first.height {
+				p.first = victim{id: id, height: r.height, side: side}
+			}
+		}
+		add(segment{false, r.body.File}, r.body.Length+blockfile.HeaderSize)
+		for _, u := range r.undo {
+			add(segment{true, u.File}, u.Length+blockfile.HeaderSize)
+		}
+	}
+	var chosen segment
+	var best *spacePlan
+	for seg, p := range plans {
+		if !b.visit() {
+			return ErrClosed
+		}
+		if p.first.height == 0 {
+			continue
+		}
+		if best == nil || p.protected < best.protected || p.protected == best.protected && p.first.before(best.first) {
+			chosen, best = seg, p
+		}
+	}
+	if !s.volume.low || generation != s.generation || fork != s.forkRevision {
+		return nil
+	}
+	if best == nil {
+		return s.spaceError("all remaining history is protected", s.volume.needed)
+	}
+	if best.protected != 0 && !s.fits(best.protected) {
+		return s.spaceError("insufficient temporary space for protected records", best.protected)
+	}
+	// Seal the source before the final inventory. A concurrent extension
+	// cannot add a reference to this file after the scan has passed it.
+	s.files.Rotate()
+	s.undo.Rotate()
+	s.segmentKnown = false
+	var queue victims
+	var remaining uint64
+	for id, r := range s.live {
+		if !b.visit() {
+			return ErrClosed
+		}
+		size := segmentBytes(r, chosen)
+		if size == 0 {
+			continue
+		}
+		remaining += size
+		_, side := s.alternatives[id]
+		if id != s.tip && r.height != 0 && !pins.pinned[id] && (side || r.height <= pins.retainAfter) {
+			heap.Push(&queue, victim{id: id, height: r.height, side: side})
+		}
+	}
+	if remaining != best.total {
+		return nil
+	}
+	for len(queue) != 0 {
+		if !b.visit() {
+			return ErrClosed
+		}
+		if err := pins.refresh(s, b); err != nil {
+			return err
+		}
+		if !s.volume.low || generation != s.generation || fork != s.forkRevision {
+			return nil
+		}
+		v := heap.Pop(&queue).(victim)
+		if v.id == s.tip || pins.pinned[v.id] || !v.side && v.height > pins.retainAfter {
+			return nil
+		}
+		if best.protected != 0 && !s.fits(best.protected) {
+			return s.spaceError("temporary space changed during pruning", best.protected)
+		}
+		size := segmentBytes(s.live[v.id], chosen)
+		if err := s.drop(v.id); err != nil {
+			return err
+		}
+		remaining -= size
+		s.stats.BlocksRemoved++
+		s.stats.LastProgress = time.Now()
+		if !b.pause() {
+			return ErrClosed
+		}
+		if !s.volume.low || remaining == 0 {
+			break
+		}
+		deficit := s.reserve() + s.volume.needed + spaceMargin - s.volume.free
+		if s.fits(remaining) && best.total-remaining >= deficit {
+			break
+		}
+	}
+	err := s.compact(b)
+	if s.volume.low && s.volume.free > start && errors.Is(err, blockfile.ErrSpace) {
+		return nil
+	}
+	if err == nil && s.volume.low && s.volume.free <= start {
+		return s.spaceError("no measured space gain after reclamation", s.volume.needed)
+	}
+	return err
+}
+
+func segmentBytes(r liveRecord, seg segment) uint64 {
+	var size uint64
+	if seg.undo {
+		for _, u := range r.undo {
+			if u.File == seg.file {
+				size += u.Length + blockfile.HeaderSize
+			}
+		}
+	} else if r.body.File == seg.file {
+		size = r.body.Length + blockfile.HeaderSize
+	}
+	return size
+}
+
+type relocation struct {
+	seg  segment
+	size uint64
+}
+
+type relocations []relocation
+
+func (r relocations) Len() int           { return len(r) }
+func (r relocations) Less(i, j int) bool { return r[i].size < r[j].size }
+func (r relocations) Swap(i, j int)      { r[i], r[j] = r[j], r[i] }
+func (r *relocations) Push(x any)        { *r = append(*r, x.(relocation)) }
+func (r *relocations) Pop() any {
+	n := len(*r) - 1
+	x := (*r)[n]
+	*r = (*r)[:n]
+	return x
+}
+
 // Move surviving records before unlinking a mixed segment. Each reference
 // switch is durable, so a crash leaves only unreferenced bytes to reclaim.
 func (s *Store) compact(b *pruneBudget) error {
@@ -426,6 +632,7 @@ func (s *Store) compact(b *pruneBudget) error {
 	s.undo.Rotate()
 	s.segmentKnown = false
 	groups := make(map[segment][]Hash)
+	sizes := make(map[segment]uint64)
 	for id, r := range s.live {
 		if !b.visit() {
 			return ErrClosed
@@ -435,6 +642,7 @@ func (s *Store) compact(b *pruneBudget) error {
 				ids := groups[seg]
 				if len(ids) == 0 || ids[len(ids)-1] != id {
 					groups[seg] = append(ids, id)
+					sizes[seg] += segmentBytes(r, seg)
 				}
 			}
 		}
@@ -444,21 +652,25 @@ func (s *Store) compact(b *pruneBudget) error {
 		}
 	}
 	// Reclaim empty files first, before allocating space for mixed files.
+	var mixed relocations
 	for seg := range s.dirty {
 		if !b.visit() {
 			return ErrClosed
 		}
 		if len(groups[seg]) != 0 {
+			heap.Push(&mixed, relocation{seg, sizes[seg]})
 			continue
 		}
 		if err := s.releaseSegment(seg, b); err != nil {
 			return err
 		}
 	}
-	for seg := range s.dirty {
+	for len(mixed) != 0 {
 		if !b.visit() {
 			return ErrClosed
 		}
+		job := heap.Pop(&mixed).(relocation)
+		seg := job.seg
 		f := s.files
 		if seg.undo {
 			f = s.undo
@@ -466,6 +678,9 @@ func (s *Store) compact(b *pruneBudget) error {
 		for _, id := range groups[seg] {
 			if !b.visit() {
 				return ErrClosed
+			}
+			if (s.reserve() != 0 || s.cfg.PruneGiB != 0) && !s.fits(job.size) {
+				return s.spaceError("insufficient temporary space for segment compaction", job.size)
 			}
 			r, err := s.record(id)
 			if err != nil {
@@ -499,6 +714,7 @@ func (s *Store) compact(b *pruneBudget) error {
 			if err = s.db.Set(key('B', id), encoded, pebble.Sync); err != nil {
 				return err
 			}
+			job.size -= segmentBytes(s.live[id], seg)
 			s.track(id, r)
 			if _, ok := s.alternatives[id]; ok {
 				s.alternatives[id] = s.live[id]

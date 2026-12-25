@@ -74,15 +74,21 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 		frames = append(frames, raw)
 		v = next
 	}
-	openHistory := func(t *testing.T, height int) *Store {
+	openVolume := func(t *testing.T, height int, cfg config.Config, available func(string) (uint64, error), split bool) *Store {
 		t.Helper()
-		cfg := c
 		cfg.DataDir = t.TempDir()
 		store := must(Open(cfg, net))
+		if available != nil {
+			store.available = available
+		}
 		t.Cleanup(func() { check(t, store.Close()) })
 		check(t, store.Save(g, nil, views[0]))
 		check(t, store.Activate(Hash{}, views[0]))
 		for i := range height {
+			if split && i == height-1 {
+				store.files.Rotate()
+				store.undo.Rotate()
+			}
 			var b block.Block
 			check(t, b.UnmarshalBinary(frames[i]))
 			check(t, store.Save(&b, views[i], views[i+1]))
@@ -90,6 +96,115 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 		}
 		return store
 	}
+	openHistory := func(t *testing.T, height int) *Store {
+		return openVolume(t, height, c, nil, false)
+	}
+	t.Run("volume pressure below quota", func(t *testing.T) {
+		cfg := c
+		cfg.MinFreeDiskGiB = 1
+		free := uint64(2 * config.GiB)
+		var store *Store
+		store = openVolume(t, 3, cfg, func(string) (uint64, error) {
+			if store != nil && store.stats.SegmentsFreed != 0 {
+				free = 2 * config.GiB
+			}
+			return free, nil
+		}, true)
+		before := must(store.Usage())
+		if before.LiveBytes >= cfg.PruneGiB*config.GiB {
+			t.Fatal("fixture exceeds quota")
+		}
+		revision := store.PruneRevision()
+		var b block.Block
+		check(t, b.UnmarshalBinary(frames[3]))
+		// The body fits but its undo and metadata do not.
+		free = store.reserve() + uint64(len(frames[3])) + blockfile.HeaderSize
+		if err := store.Save(&b, views[3], views[4]); !errors.Is(err, blockfile.ErrSpace) {
+			t.Fatal("forecast ignored", err)
+		}
+		if store.PruneRevision() == revision || must(store.Usage()).SegmentBytes != before.SegmentBytes {
+			t.Fatal("missing wakeup or partial append")
+		}
+		check(t, store.Prune(nil))
+		stats := store.PruneStats()
+		if stats.BlocksRemoved != 2 || stats.SegmentsFreed != 2 || stats.ReferencesMoved != 0 || store.volume.low {
+			t.Fatal("unexpected reclamation", stats)
+		}
+		if must(store.Restore()).Tip() != views[3].Tip() {
+			t.Fatal("confirmed tip changed")
+		}
+		check(t, store.Save(&b, views[3], views[4]))
+		check(t, store.Activate(views[3].Tip(), views[4]))
+		check(t, must(store.Restore()).Audit())
+	})
+	t.Run("archive mode", func(t *testing.T) {
+		cfg := c
+		cfg.MinFreeDiskGiB, cfg.PruneGiB = 1, 0
+		free := uint64(2 * config.GiB)
+		store := openVolume(t, 3, cfg, func(string) (uint64, error) { return free, nil }, true)
+		free = store.reserve() - 1
+		check(t, store.CheckPressure())
+		if err := store.Prune(nil); !errors.Is(err, blockfile.ErrSpace) || store.PruneStats().Blocked == "" {
+			t.Fatal("missing archive diagnostic", err)
+		}
+		for i := range 3 {
+			if !bytes.Equal(must(store.Block(ids[i])), frames[i]) {
+				t.Fatal("archive body removed")
+			}
+		}
+		if err := store.Activate(views[3].Tip(), views[2]); !errors.Is(err, blockfile.ErrSpace) || must(store.Restore()).Tip() != views[3].Tip() {
+			t.Fatal("activation changed the confirmed tip", err)
+		}
+		free = 2 * config.GiB
+		check(t, store.Prune(nil))
+		check(t, must(store.Restore()).Audit())
+	})
+	t.Run("protected records and hysteresis", func(t *testing.T) {
+		cfg := c
+		cfg.MinFreeDiskGiB = 1
+		free := uint64(2 * config.GiB)
+		store := openVolume(t, 1, cfg, func(string) (uint64, error) { return free, nil }, false)
+		free = store.reserve() - 1
+		if err := store.Prune(nil); !errors.Is(err, blockfile.ErrSpace) || store.PruneStats().BlocksRemoved != 0 {
+			t.Fatal("protected body eligible", err)
+		}
+		free = store.reserve() + spaceMargin - 1
+		check(t, store.CheckPressure())
+		if !store.volume.low {
+			t.Fatal("pressure cleared early")
+		}
+		free++
+		check(t, store.Prune(nil))
+		if store.volume.low || store.PruneStats().Blocked != "" || must(store.Restore()).Tip() != views[1].Tip() {
+			t.Fatal("stale pressure or changed tip")
+		}
+	})
+	t.Run("mixed segment needs scratch space", func(t *testing.T) {
+		cfg := c
+		cfg.MinFreeDiskGiB = 1
+		free := uint64(2 * config.GiB)
+		store := openVolume(t, 3, cfg, func(string) (uint64, error) { return free, nil }, false)
+		check(t, store.drop(ids[0]))
+		before := must(store.Usage())
+		free = store.reserve() + 1
+		if err := store.Prune(nil); !errors.Is(err, blockfile.ErrSpace) {
+			t.Fatal("missing compaction diagnostic", err)
+		}
+		if store.PruneStats().ReferencesMoved != 0 || must(store.Usage()).SegmentBytes != before.SegmentBytes {
+			t.Fatal("unfunded compaction started")
+		}
+		free = 2 * config.GiB
+		check(t, store.Prune(nil))
+		if len(store.dirty) != 0 || store.PruneStats().SegmentsFreed == 0 {
+			t.Fatal("compaction not resumed")
+		}
+		for _, id := range ids[1:3] {
+			if len(must(store.Block(id))) == 0 || len(must(store.Undo(id))) == 0 {
+				t.Fatal("lost surviving record")
+			}
+		}
+		check(t, must(store.Restore()).Audit())
+	})
 	t.Run("bounded progress under load", func(t *testing.T) {
 		store := openHistory(t, 3)
 		limit := uint64(1)

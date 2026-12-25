@@ -30,16 +30,21 @@ type Ref struct{ File, Offset, Length uint64 }
 func (r Ref) End() uint64 { return r.Offset + HeaderSize + r.Length }
 
 type Files struct {
+	available                  func(string) (uint64, error)
 	dir, prefix                string
 	limit, reserve, last, size uint64
 }
 
 func Open(root string, undo bool, minFree uint64) (*Files, error) {
+	return OpenWithSpace(root, undo, minFree, Available)
+}
+
+func OpenWithSpace(root string, undo bool, minFree uint64, available func(string) (uint64, error)) (*Files, error) {
 	dir, prefix, limit := "blocks", "blk", uint64(config.MaxBlockFileSize)
 	if undo {
 		dir, prefix, limit = "undo", "rev", config.MaxUndoFileSize
 	}
-	f := &Files{dir: filepath.Join(root, dir), prefix: prefix, limit: limit, reserve: minFree}
+	f := &Files{dir: filepath.Join(root, dir), prefix: prefix, limit: limit, reserve: minFree, available: available}
 	if err := os.MkdirAll(f.dir, 0700); err != nil {
 		return nil, err
 	}
@@ -118,11 +123,11 @@ func (f *Files) Append(data []byte) (ref Ref, result error) {
 		return Ref{}, ErrCorrupt
 	}
 	if f.reserve != 0 {
-		free, e := Available(f.dir)
+		free, e := f.available(f.dir)
 		if e != nil {
 			return Ref{}, e
 		}
-		if free < f.reserve+length+HeaderSize {
+		if free < f.reserve || free-f.reserve < length+HeaderSize {
 			return Ref{}, ErrSpace
 		}
 	}

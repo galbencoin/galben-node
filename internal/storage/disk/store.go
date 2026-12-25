@@ -13,6 +13,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/cockroachdb/pebble/v2"
 
@@ -77,6 +78,8 @@ func decode(raw []byte) (Record, error) {
 }
 
 type Store struct {
+	available                 func(string) (uint64, error)
+	volume                    volumeState
 	cursor                    *pruneCursor
 	stats                     PruneStats
 	revision                  atomic.Uint64
@@ -228,7 +231,7 @@ func Open(c config.Config, net protocol.NetworkConfig) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{intents: make(map[Hash]uint64), alternatives: make(map[Hash]liveRecord), live: make(map[Hash]liveRecord), dirty: make(map[segment]bool), root: root, cfg: c, net: net, db: db}
+	s := &Store{available: blockfile.Available, intents: make(map[Hash]uint64), alternatives: make(map[Hash]liveRecord), live: make(map[Hash]liveRecord), dirty: make(map[segment]bool), root: root, cfg: c, net: net, db: db}
 	if err = s.recover(); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
@@ -275,11 +278,12 @@ func (s *Store) recover() error {
 	} else if !errors.Is(err, ErrMissing) {
 		return err
 	}
-	s.files, err = blockfile.Open(s.root, false, s.cfg.MinFreeDiskGiB*config.GiB)
+	available := func(path string) (uint64, error) { return s.available(path) }
+	s.files, err = blockfile.OpenWithSpace(s.root, false, s.reserve(), available)
 	if err != nil {
 		return err
 	}
-	s.undo, err = blockfile.Open(s.root, true, s.cfg.MinFreeDiskGiB*config.GiB)
+	s.undo, err = blockfile.OpenWithSpace(s.root, true, s.reserve(), available)
 	if err != nil {
 		return err
 	}
@@ -412,18 +416,89 @@ func (s *Store) Close() error {
 	return err
 }
 
-func (s *Store) checkSpace() error {
-	if s.cfg.MinFreeDiskGiB == 0 {
+// Keep a margin after a failed write so that the next small write does not
+// immediately restart reclamation. The reserve itself is never spent on copies.
+const spaceMargin = 16 * config.MiB
+
+type volumeState struct {
+	free, needed uint64
+	low          bool
+	blockedFree  uint64
+	blockedErr   error
+}
+
+func (s *Store) reserve() uint64 { return s.cfg.MinFreeDiskGiB * config.GiB }
+
+func (s *Store) fits(n uint64) bool {
+	return s.volume.free >= s.reserve() && s.volume.free-s.reserve() >= n
+}
+
+func (s *Store) requestSpace(n uint64) {
+	v := &s.volume
+	if !v.low || n > v.needed {
+		v.low = true
+		v.needed = max(n, v.needed)
+		v.blockedErr = nil
+		s.revision.Add(1)
+	}
+}
+
+func (s *Store) measureSpace() error {
+	if s.cfg.PruneGiB == 0 && s.reserve() == 0 && !s.volume.low {
 		return nil
 	}
-	free, err := blockfile.Available(s.root)
+	free, err := s.available(s.root)
 	if err != nil {
 		return err
 	}
-	if free < s.cfg.MinFreeDiskGiB*config.GiB {
-		return blockfile.ErrSpace
+	v := &s.volume
+	v.free = free
+	if !s.fits(v.needed) {
+		s.requestSpace(v.needed)
+	} else if v.low && (s.cfg.PruneGiB == 0 || free-s.reserve()-v.needed >= spaceMargin) {
+		v.low, v.needed, v.blockedErr = false, 0, nil
+		s.revision.Add(1)
 	}
 	return nil
+}
+
+// CheckPressure also observes changes caused by other users of the volume.
+func (s *Store) CheckPressure() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return ErrClosed
+	}
+	return s.measureSpace()
+}
+
+func (s *Store) spaceError(reason string, needed uint64) error {
+	return fmt.Errorf("%w: %s (available %d, reserve %d, required %d bytes)", blockfile.ErrSpace, reason, s.volume.free, s.reserve(), needed)
+}
+
+func (s *Store) checkSpace(n uint64) error {
+	if s.cfg.PruneGiB == 0 && s.reserve() == 0 {
+		return nil
+	}
+	if err := s.measureSpace(); err != nil {
+		return err
+	}
+	if !s.fits(n) {
+		s.requestSpace(n)
+		return s.spaceError("write deferred", n)
+	}
+	return nil
+}
+
+// The volume may fill between the forecast and the actual append.
+func (s *Store) writeError(err error, needed uint64) error {
+	if errors.Is(err, blockfile.ErrSpace) {
+		s.requestSpace(needed)
+	} else if errors.Is(err, syscall.ENOSPC) {
+		s.requestSpace(needed)
+		return errors.Join(blockfile.ErrSpace, err)
+	}
+	return err
 }
 
 // Save writes a validated candidate, independently of whether it wins selection.
@@ -440,9 +515,6 @@ func (s *Store) Stage(b *block.Block, parent, next *state.View, complete bool) e
 	}
 	if b == nil || next == nil || next.Config() != s.net || next.Tip() != b.Hash {
 		return ErrNetwork
-	}
-	if err := s.checkSpace(); err != nil {
-		return err
 	}
 	raw, err := b.MarshalBinary()
 	if err != nil {
@@ -472,6 +544,35 @@ func (s *Store) Stage(b *block.Block, parent, next *state.View, complete bool) e
 	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
+	// Account for every frame and undo fragment before publishing any bytes.
+	var data []byte
+	var required uint64
+	if r.Body.Length == 0 {
+		required = uint64(len(raw)) + blockfile.HeaderSize
+		if err = s.index(batch, b, false); err != nil {
+			return err
+		}
+	}
+	if parent != nil && len(r.Undo) == 0 {
+		data, err = next.UndoData(parent)
+		if err != nil {
+			return err
+		}
+		const payload = config.MaxUndoFileSize - blockfile.HeaderSize
+		chunks := (len(data) + payload - 1) / payload
+		required += uint64(len(data) + chunks*(blockfile.HeaderSize+binary.Size(blockfile.Ref{})))
+	}
+	// Include index entries and an upper bound for the two encoded batch
+	// entry headers. Pebble can allocate additional space during a flush.
+	const entryHeader = 1 + 2*binary.MaxVarintLen32
+	recordSize := block.HeaderSize + len(r.Work) + len(r.Fees) + (1+len(r.Undo))*binary.Size(blockfile.Ref{})
+	required += uint64(batch.Len() + entryHeader + len(b.Hash) + 1 + recordSize)
+	if intent {
+		required += uint64(entryHeader + len(b.Hash) + 1 + 8)
+	}
+	if err = s.checkSpace(required); err != nil {
+		return err
+	}
 	if r.Body.Length == 0 || parent != nil && len(r.Undo) == 0 {
 		side := b.Header.PreviousBlockHash != s.tip
 		if !s.segmentKnown || side != s.segmentSide || b.Header.Height == 0 {
@@ -483,26 +584,17 @@ func (s *Store) Stage(b *block.Block, parent, next *state.View, complete bool) e
 	if r.Body.Length == 0 {
 		r.Body, err = s.files.Append(raw)
 		if err != nil {
-			return err
-		}
-		if err = s.index(batch, b, false); err != nil {
-			return err
+			return s.writeError(err, required)
 		}
 	}
-	if parent != nil && len(r.Undo) == 0 {
-		data, e := next.UndoData(parent)
+	for len(data) > 0 {
+		n := min(len(data), config.MaxUndoFileSize-blockfile.HeaderSize)
+		ref, e := s.undo.Append(data[:n])
 		if e != nil {
-			return e
+			return s.writeError(e, required)
 		}
-		for len(data) > 0 {
-			n := min(len(data), config.MaxUndoFileSize-blockfile.HeaderSize)
-			ref, e := s.undo.Append(data[:n])
-			if e != nil {
-				return e
-			}
-			r.Undo = append(r.Undo, ref)
-			data = data[n:]
-		}
+		r.Undo = append(r.Undo, ref)
+		data = data[n:]
 	}
 	encoded, err := r.encode()
 	if err != nil {
@@ -517,8 +609,11 @@ func (s *Store) Stage(b *block.Block, parent, next *state.View, complete bool) e
 			return err
 		}
 	}
+	if err = s.checkSpace(uint64(batch.Len())); err != nil {
+		return s.writeError(err, required)
+	}
 	if err = batch.Commit(pebble.Sync); err != nil {
-		return fmt.Errorf("publish record: %w", err)
+		return fmt.Errorf("publish record: %w", s.writeError(err, required))
 	}
 	if intent {
 		s.intents[b.Hash] = s.sequence
@@ -606,7 +701,7 @@ func (s *Store) Usage() (Usage, error) {
 			u.SegmentBytes += uint64(info.Size())
 		}
 	}
-	free, err := blockfile.Available(s.root)
+	free, err := s.available(s.root)
 	u.FreeBytes = free
 	return u, err
 }
