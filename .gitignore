@@ -36,5 +36,4 @@ vendor/
 .history/
 
 # Galben
-internal/bootstrap
 galben-genesis
