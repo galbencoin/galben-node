@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 
 	"galben.org/node/internal/p2p/service"
@@ -20,6 +21,11 @@ type Node struct {
 // The optional clock returns Unix seconds; nil uses the system clock.
 // Cancelling ctx initiates shutdown; Close waits for the result.
 func Open(ctx context.Context, c Config, clock func() uint64) (*Node, error) {
+	return OpenWithLogger(ctx, c, clock, nil)
+}
+
+// OpenWithLogger starts the node with an optional diagnostic logger.
+func OpenWithLogger(ctx context.Context, c Config, clock func() uint64, logger *slog.Logger) (*Node, error) {
 	if ctx == nil {
 		return nil, errors.New("nil node context")
 	}
@@ -34,7 +40,7 @@ func Open(ctx context.Context, c Config, clock func() uint64) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	s, err := service.Open(ctx, cfg, net, raw, clock)
+	s, err := service.OpenWithLogger(ctx, cfg, net, raw, clock, logger)
 	if err != nil {
 		return nil, err
 	}
