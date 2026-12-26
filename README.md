@@ -34,6 +34,19 @@ base, and only one node can own each directory at a time.
 Build with `-tags testnet` to use the embedded testnet genesis. Mainnet
 startup is disabled until its genesis and difficulty are approved.
 
+## Diagnostics
+
+Call `n.Diagnostics()` to obtain the compiled network and protocol version,
+local peer ID, listening multiaddresses, chain identifiers, validated height
+and tip, mempool accounting, synchronization progress and maintenance error.
+Peers are grouped by ID with inbound and outbound connections. A transport
+connection is not necessarily a compatible peer: the status exchange must
+accept the chain ID and genesis first. An absent announced height means no
+accepted status; zero is a valid announced height. Latency is the last
+successful RTT measurement when available. Snapshots contain independent
+copies and can be read concurrently with connection changes and shutdown.
+Transport and chain are sampled independently.
+
 ## Local development
 
 Go 1.27.4 and a temporary workspace containing the Galben modules are

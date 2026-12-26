@@ -9,6 +9,7 @@ require (
 	galben.org/node/internal/identity v0.0.0-20261225223424-ca682a95ada4
 	galben.org/node/internal/ledger v0.0.0-20261226131154-475535055ac5
 	galben.org/node/internal/monetary v0.0.0-20261225221746-9c14a0357753
+	galben.org/node/internal/p2p v0.0.0-20261226131212-9d3ad039ba71
 	galben.org/node/internal/p2p/service v0.0.0
 	galben.org/node/internal/poas/pow v0.0.0-20261225223935-e5cc791ac4d2
 	galben.org/node/internal/protocol v0.0.0-20261226131905-5ddb6b463d15
@@ -21,7 +22,6 @@ require (
 	galben.org/node/internal/crypto v0.0.0-20261225221746-7ec201881ac6 // indirect
 	galben.org/node/internal/mempool v0.0.0-20261226131200-354f722eaff1 // indirect
 	galben.org/node/internal/mining v0.0.0-20261226131207-a15ff2bff2f8 // indirect
-	galben.org/node/internal/p2p v0.0.0-20261226131212-9d3ad039ba71 // indirect
 	galben.org/node/internal/p2p/compact v0.0.0-20261226131217-98bf518ef261 // indirect
 	galben.org/node/internal/p2p/discovery v0.0.0-20261226131438-19635d2a6147 // indirect
 	galben.org/node/internal/p2p/gossip v0.0.0-20261226131446-89ebb02c3ce7 // indirect
