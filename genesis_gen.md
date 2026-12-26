@@ -24,6 +24,7 @@ go build -mod=mod -tags=testnet -o ./dist/galben-genesis ./cmd/genesis
 ## Generate the Mainnet Genesis Block
 
 ```bash
+
 go build -mod=mod -o ./dist/galben-genesis ./cmd/genesis
 
 ./dist/galben-genesis create \

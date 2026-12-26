@@ -1,5 +1,3 @@
-//go:build testnet
-
 package main
 
 import (
@@ -14,8 +12,6 @@ import (
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/genesis"
 	"galben.org/node/internal/identity"
-	"galben.org/node/internal/networks"
-	"galben.org/node/internal/protocol"
 )
 
 func main() {
@@ -56,8 +52,8 @@ func printUsage() {
 	fmt.Println("Galben Genesis CLI")
 	fmt.Println()
 	fmt.Println("Usage:")
-	fmt.Println("  galben-genesis create --network testnet --timestamp <unix> --output <file>")
-	fmt.Println("  galben-genesis verify --network testnet --input <file>")
+	fmt.Printf("  galben-genesis create --network %s --timestamp <unix> --output <file>\n", networkName)
+	fmt.Printf("  galben-genesis verify --network %s --input <file>\n", networkName)
 	fmt.Println()
 	fmt.Println("Commands:")
 	fmt.Println("  create    Generate and sign a genesis block")
@@ -79,12 +75,12 @@ func create(args []string) error {
 		return errors.New("unexpected positional arguments")
 	}
 
-	if *network != "testnet" {
-		return errors.New("only testnet is supported")
+	if *network != networkName {
+		return fmt.Errorf("this binary only supports %s", networkName)
 	}
 
-	if networks.TestnetGenesisBlockHash != "" {
-		return errors.New("testnet genesis is already configured")
+	if genesisHash != "" {
+		return fmt.Errorf("%s genesis is already configured", networkName)
 	}
 
 	if *timestamp == 0 {
@@ -106,11 +102,11 @@ func create(args []string) error {
 		)
 	}
 
-	if genesis.TransactionCount != 1_000 || block.MinimumBlockInterval != 10 {
-		return errors.New("invalid testnet build parameters")
+	if genesis.TransactionCount != expectedCount || block.MinimumBlockInterval != expectedInterval {
+		return fmt.Errorf("invalid %s build parameters", networkName)
 	}
 
-	id, err := networks.TestnetID()
+	id, err := networkID()
 	if err != nil {
 		return err
 	}
@@ -138,7 +134,7 @@ func create(args []string) error {
 		)
 	}
 
-	cfg, err := protocol.NewTestNetwork(id, b.Hash)
+	cfg, err := newNetwork(id, b.Hash)
 	if err != nil {
 		return fmt.Errorf("create network configuration: %w", err)
 	}
@@ -159,9 +155,9 @@ func create(args []string) error {
 	fmt.Println()
 	fmt.Println("Output:", *output)
 	fmt.Println()
-	fmt.Println("Set the following constant in internal/networks/testnet.go:")
+	fmt.Printf("Set the following constant in internal/networks/%s.go:\n", networkName)
 	fmt.Println()
-	fmt.Printf("TestnetGenesisBlockHash = \"%x\"\n", b.Hash)
+	fmt.Printf("%s = \"%x\"\n", hashConstant, b.Hash)
 
 	return nil
 }
@@ -180,15 +176,15 @@ func verify(args []string) error {
 		return errors.New("unexpected positional arguments")
 	}
 
-	if *network != "testnet" {
-		return errors.New("only testnet is supported")
+	if *network != networkName {
+		return fmt.Errorf("this binary only supports %s", networkName)
 	}
 
 	if *input == "" {
 		return errors.New("input file is required")
 	}
 
-	cfg, err := networks.Testnet()
+	cfg, err := configuredNetwork()
 	if err != nil {
 		return err
 	}
@@ -285,7 +281,7 @@ func readGenesis(path string) ([]byte, error) {
 }
 
 func printGenesis(b *block.Block, id block.ChainID, size int) {
-	fmt.Printf("Network:                testnet\n")
+	fmt.Printf("Network:                %s\n", networkName)
 	fmt.Printf("Chain ID:               %x\n", id)
 	fmt.Printf("Genesis block hash:     %x\n", b.Hash)
 	fmt.Printf("Merkle root:            %x\n", b.Header.MerkleRoot)
