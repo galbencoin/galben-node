@@ -35,5 +35,5 @@ vendor/
 # .vscode/
 .history/
 
-# Galben
-galben-genesis
+# Dist
+dist
