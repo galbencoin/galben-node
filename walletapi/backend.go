@@ -26,3 +26,14 @@ type Movement struct {
 	Block [64]byte
 	Raw []byte
 }
+
+// Backend reads one active network and admits local transactions.
+// It is valid while its owning node remains open.
+type Backend interface {
+	Tip() (Tip, error)
+	Account(Address) (Account, error)
+	Reserve(ID) (Amount, error)
+	ActiveHash(uint64) ([64]byte, error)
+	Movements(Address, func(Movement) error) error
+	Submit([]byte) error
+}

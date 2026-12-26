@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"galben.org/node/internal/config"
+	"galben.org/node/internal/protocol"
 )
 
 func TestConfigConversion(t *testing.T) {
@@ -31,6 +32,8 @@ func TestConfigConversion(t *testing.T) {
 	c.MiningRefreshSeconds = 23
 	c.Validation = ValidationConfig{MaxConcurrentBlockValidations: 3, MaxPendingBlocks: 37, MaxPendingMemoryMiB: 99, SignatureWorkers: 4}
 	c.P2P = P2PConfig{
+		ListenAddress:                   "127.0.0.1",
+		LocalOnly:                       protocol.CompiledNetworkMode == protocol.TestNetwork,
 		Port:                            28445,
 		MemoryMiB:                       600,
 		UploadMiBPerSecond:              8,

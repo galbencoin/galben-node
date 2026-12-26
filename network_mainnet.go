@@ -9,7 +9,16 @@ import (
 	"galben.org/node/internal/protocol"
 )
 
-func compiledNetwork() (protocol.NetworkConfig, []byte, error) {
+var errTestnetConsensus = errors.New("experimental consensus is available only in testnet")
+
+func testnetProfile() (protocol.NetworkConfig, error) {
+	return protocol.NetworkConfig{}, errTestnetConsensus
+}
+
+func compiledNetwork(consensus *TestnetConsensus) (protocol.NetworkConfig, []byte, error) {
+	if consensus != nil {
+		return protocol.NetworkConfig{}, nil, errTestnetConsensus
+	}
 	if _, err := networks.Mainnet(); err != nil {
 		return protocol.NetworkConfig{}, nil, err
 	}

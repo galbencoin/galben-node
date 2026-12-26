@@ -5,16 +5,23 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"time"
 
+	"galben.org/node/internal/block"
+	"galben.org/node/internal/config"
 	"galben.org/node/internal/p2p/service"
 )
 
 // Node owns a single P2P service and its ledger.
 type Node struct {
-	service  *service.Service
-	done     chan struct{}
-	once     sync.Once
-	closeErr error
+	service               *service.Service
+	done                  chan struct{}
+	once                  sync.Once
+	closeErr              error
+	dataDir               string
+	localOnly             bool
+	miningMu              sync.Mutex
+	miningOpened, closing bool
 }
 
 // Open starts the compiled network with the supplied local configuration.
@@ -26,6 +33,39 @@ func Open(ctx context.Context, c Config, clock func() uint64) (*Node, error) {
 
 // OpenWithLogger starts the node with an optional diagnostic logger.
 func OpenWithLogger(ctx context.Context, c Config, clock func() uint64, logger *slog.Logger) (*Node, error) {
+	return OpenWithBootstrap(ctx, c, clock, logger, nil)
+}
+
+// NormalizeBootstrap validates and deduplicates explicit testnet seeds
+// without opening a node or changing local configuration.
+func NormalizeBootstrap(c P2PConfig, addresses []string) ([]string, error) {
+	return service.NormalizeBootstrap(config.P2P(c), addresses)
+}
+
+// OpenWithBootstrap starts a node with optional explicit testnet seeds.
+func OpenWithBootstrap(ctx context.Context, c Config, clock func() uint64, logger *slog.Logger, addresses []string) (*Node, error) {
+	return OpenWithDiscovery(ctx, c, clock, logger, addresses, false)
+}
+
+// ValidateMDNS validates optional LAN discovery without opening a node.
+func ValidateMDNS(c P2PConfig, enabled bool) error {
+	return service.ValidateMDNS(config.P2P(c), enabled)
+}
+
+// OpenWithDiscovery starts a node with explicit seeds and optional testnet mDNS.
+func OpenWithDiscovery(ctx context.Context, c Config, clock func() uint64, logger *slog.Logger, addresses []string, mdns bool) (*Node, error) {
+	return OpenWithConsensus(ctx, c, clock, logger, addresses, mdns, nil)
+}
+
+// OpenWithConsensus starts the compiled network. A nil consensus uses its
+// defaults. Non-nil settings are accepted only in testnet builds.
+func OpenWithConsensus(ctx context.Context, c Config, clock func() uint64, logger *slog.Logger, addresses []string, mdns bool, consensus *TestnetConsensus) (*Node, error) {
+	return OpenWithRules(ctx, c, clock, logger, addresses, mdns, consensus, nil)
+}
+
+// OpenWithRules also accepts a per-node testnet profile. Nil keeps the
+// compiled rules. No runtime rule is negotiated or written to disk.
+func OpenWithRules(ctx context.Context, c Config, clock func() uint64, logger *slog.Logger, addresses []string, mdns bool, consensus *TestnetConsensus, rules *TestnetRules) (*Node, error) {
 	if ctx == nil {
 		return nil, errors.New("nil node context")
 	}
@@ -36,15 +76,33 @@ func OpenWithLogger(ctx context.Context, c Config, clock func() uint64, logger *
 	if err != nil {
 		return nil, err
 	}
-	net, raw, err := compiledNetwork()
+	if err := ValidateMDNS(c.P2P, mdns); err != nil {
+		return nil, err
+	}
+	seeds, err := NormalizeBootstrap(c.P2P, addresses)
 	if err != nil {
 		return nil, err
 	}
-	s, err := service.OpenWithLogger(ctx, cfg, net, raw, clock, logger)
+	var selected TestnetRules
+	if rules != nil {
+		selected = *rules
+		if err := selected.Validate(); err != nil {
+			return nil, err
+		}
+		cfg.ReconstructionTimeout = time.Duration(selected.BlockReconstructionTimeoutSeconds) * time.Second
+	}
+	net, raw, err := compiledNetwork(consensus)
 	if err != nil {
 		return nil, err
 	}
-	n := &Node{service: s, done: make(chan struct{})}
+	if rules != nil && selected.BlockRules != BlockRules(block.DefaultRules()) {
+		net.Rules = block.Rules(selected.BlockRules)
+	}
+	s, err := service.OpenWithDiscovery(ctx, cfg, net, raw, clock, logger, seeds, mdns)
+	if err != nil {
+		return nil, err
+	}
+	n := &Node{service: s, done: make(chan struct{}), dataDir: cfg.Directory(net.Mode), localOnly: cfg.P2P.LocalOnly}
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -62,6 +120,9 @@ func (n *Node) Close() error {
 		return nil
 	}
 	n.once.Do(func() {
+		n.miningMu.Lock()
+		n.closing = true
+		n.miningMu.Unlock()
 		n.closeErr = n.service.Close()
 		close(n.done)
 	})

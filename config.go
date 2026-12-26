@@ -31,6 +31,8 @@ type ValidationConfig struct {
 
 // P2PConfig controls the transport, peer limits and synchronization budgets.
 type P2PConfig struct {
+	ListenAddress                   string
+	LocalOnly                       bool
 	Port                            int
 	MemoryMiB                       int
 	UploadMiBPerSecond              int
@@ -113,6 +115,8 @@ func (c Config) internalConfig() (config.Config, error) {
 		"GALBEN_MAX_PENDING_BLOCKS":                      count(c.Validation.MaxPendingBlocks),
 		"GALBEN_MAX_PENDING_MEMORY_MIB":                  number(c.Validation.MaxPendingMemoryMiB),
 		"GALBEN_SIGNATURE_WORKERS":                       count(c.Validation.SignatureWorkers),
+		"GALBEN_P2P_LISTEN_ADDRESS":                      c.P2P.ListenAddress,
+		"GALBEN_P2P_LOCAL_ONLY":                          flag(c.P2P.LocalOnly),
 		"GALBEN_P2P_PORT":                                count(c.P2P.Port),
 		"GALBEN_P2P_MEMORY_MIB":                          count(c.P2P.MemoryMiB),
 		"GALBEN_P2P_UPLOAD_MIB_PER_SECOND":               count(c.P2P.UploadMiBPerSecond),
