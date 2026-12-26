@@ -13,7 +13,7 @@ import (
 const (
 	TestnetChainID = "cf7db4e559e6c84a099018bb4f5c9a6ad7072f156a958712a12e7c9d3f0cb378"
 
-	TestnetGenesisBlockHash = "1b3a1dbb79aa804fb0d91397adb56338bb068de831732acb2fb13fbca79a8c45b9e2a24325d133f680ba6d6cca2bbecbc5b627b6ddbada4fb7f79ae26a25096b"
+	TestnetGenesisBlockHash = "97906ababc6740eb3055682da4508b780772c1ecfcb1cc6f60e5683c27a5e7f966e411529c90e36bc1aedcbd0151ea69e33219c99dea39148f27a26557e0c903"
 )
 
 func TestnetID() (block.ChainID, error) {
