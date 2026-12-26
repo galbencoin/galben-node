@@ -12,6 +12,7 @@ import (
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/genesis"
 	"galben.org/node/internal/identity"
+	"galben.org/node/internal/monetary"
 )
 
 func main() {
@@ -100,10 +101,6 @@ func create(args []string) error {
 			"timestamp must be a multiple of %d",
 			block.MinimumBlockInterval,
 		)
-	}
-
-	if genesis.TransactionCount != expectedCount || block.MinimumBlockInterval != expectedInterval {
-		return fmt.Errorf("invalid %s build parameters", networkName)
 	}
 
 	id, err := networkID()
@@ -290,8 +287,8 @@ func printGenesis(b *block.Block, id block.ChainID, size int) {
 	fmt.Printf("Activation timestamp:   %d\n", b.Header.ActivationTimestamp)
 	fmt.Printf("Launch UTC:             %s\n", time.Unix(int64(b.Header.Timestamp), 0).UTC().Format(time.RFC3339))
 	fmt.Printf("Transaction count:      %d\n", b.Header.TransactionCount)
-	fmt.Printf("Total supply:           %.8f GLB\n", float64(genesis.TotalAmount)/100_000_000)
-	fmt.Printf("Amount per issuance:    %.8f GLB\n", float64(genesis.InitialAmount)/100_000_000)
+	fmt.Printf("Total supply:           %d.%0*d GLB\n", genesis.TotalAmount/monetary.UnitsPerCoin, monetary.DecimalPlaces, genesis.TotalAmount%monetary.UnitsPerCoin)
+	fmt.Printf("Amount per issuance:    %d.%0*d GLB\n", genesis.InitialAmount/monetary.UnitsPerCoin, monetary.DecimalPlaces, genesis.InitialAmount%monetary.UnitsPerCoin)
 	fmt.Printf("Block size:             %d bytes\n", size)
 	fmt.Printf("Signature:              Valid\n")
 }

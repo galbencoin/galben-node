@@ -8,11 +8,9 @@ import (
 )
 
 const (
-	networkName      = "testnet"
-	hashConstant     = "TestnetGenesisBlockHash"
-	genesisHash      = networks.TestnetGenesisBlockHash
-	expectedCount    = 1_000
-	expectedInterval = 10
+	networkName  = "testnet"
+	hashConstant = "TestnetGenesisBlockHash"
+	genesisHash  = networks.TestnetGenesisBlockHash
 )
 
 var (

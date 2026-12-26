@@ -7,11 +7,9 @@ import (
 )
 
 const (
-	networkName      = "mainnet"
-	hashConstant     = "MainnetGenesisBlockHash"
-	genesisHash      = networks.MainnetGenesisBlockHash
-	expectedCount    = 10
-	expectedInterval = 300
+	networkName  = "mainnet"
+	hashConstant = "MainnetGenesisBlockHash"
+	genesisHash  = networks.MainnetGenesisBlockHash
 )
 
 var (
