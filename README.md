@@ -122,19 +122,11 @@ Mandatory stake deposits are not supplied by this API.
 
 ## Local development
 
-Go 1.27.4 and a temporary workspace containing the Galben modules are
-required for development against the supplied repositories. The service
-dependency is temporarily declared as `v0.0.0` because this snapshot has no
-published service revision. In the temporary workspace, use a version-specific
-replacement pointing to the sibling service checkout, for example from a
-workspace root containing both repositories:
-
-```sh
-go work edit -replace=galben.org/node/internal/p2p/service@v0.0.0=./galben-p2p-service
-```
-
-Pin the actual service revision when it is released. Do not commit local
-workspace replacements to the independent modules.
+Go 1.27.4 is required. The service dependency is pinned to the published
+revision `v0.0.0-20261226225630-a47cc34d747a` and the compatible internal
+module revisions. For development against sibling checkouts, use a temporary
+Go workspace. Do not commit local workspace replacements to the independent
+modules.
 
 Run tests in both build modes:
 

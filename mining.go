@@ -10,10 +10,14 @@ import (
 	"runtime"
 	"sync"
 
+	"galben.org/node/internal/block"
 	"galben.org/node/internal/identity"
 	"galben.org/node/internal/ledger"
 	"galben.org/node/internal/mining"
 	"galben.org/node/internal/poas/pow"
+	"galben.org/node/internal/protocol"
+	"galben.org/node/internal/state"
+	"galben.org/node/internal/storage/disk"
 	"galben.org/node/internal/validation"
 )
 
@@ -121,6 +125,52 @@ func (m *Mining) Ready() bool {
 	return m.node.service.MiningReady(m.allowOffline)
 }
 
+// WaitReason reports a stable readiness category, without changing the
+// service's eligibility policy. Readiness is a snapshot and can change.
+func (m *Mining) WaitReason() string {
+	if m.Ready() {
+		return ""
+	}
+	if m.node.service.Ledger.HasPendingActivation() {
+		return "pending_activation"
+	}
+	if m.node.service.MaintenanceError() != nil {
+		return "node_maintenance"
+	}
+	return "waiting_for_sync"
+}
+
+type miningNotReadyError struct{ cause string }
+
+func (e miningNotReadyError) Error() string { return "mining is not ready" }
+
+// MiningBuildCause classifies only known errors and never exposes underlying
+// candidate or storage diagnostics. The boolean identifies a readiness race.
+func MiningBuildCause(err error) (string, bool) {
+	var waiting miningNotReadyError
+	switch {
+	case errors.As(err, &waiting):
+		return waiting.cause, true
+	case errors.Is(err, protocol.ErrBeforeParent):
+		return "before_parent_activation", false
+	case errors.Is(err, protocol.ErrTimeOverflow), errors.Is(err, protocol.ErrInvalidInterval):
+		return "candidate_time", false
+	case errors.Is(err, state.ErrContext), errors.Is(err, state.ErrParent):
+		return "candidate_context", false
+	case errors.Is(err, state.ErrStake):
+		return "invalid_stake", false
+	case errors.Is(err, state.ErrReward):
+		return "invalid_rewards", false
+	case errors.Is(err, block.ErrFormat):
+		// Body validation precedes CheckStake; format errors are ambiguous.
+		return "candidate_format", false
+	case errors.Is(err, disk.ErrClosed):
+		return "ledger_closed", false
+	default:
+		return "candidate_build_failed", false
+	}
+}
+
 // MiningJob is opaque; only the public fixed-size challenge leaves Go.
 type MiningJob struct {
 	owner *Mining
@@ -130,8 +180,8 @@ type MiningJob struct {
 }
 
 func (m *Mining) Build() (*MiningJob, error) {
-	if !m.Ready() {
-		return nil, errors.New("mining is not ready")
+	if cause := m.WaitReason(); cause != "" {
+		return nil, miningNotReadyError{cause}
 	}
 	j, err := m.node.service.Ledger.Build(m.signer.PublicKey(), m.reward, nil)
 	if err != nil {
