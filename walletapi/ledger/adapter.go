@@ -44,11 +44,17 @@ func (a Adapter) Movements(address api.Address, visit func(api.Movement) error) 
 	for {
 		rows, next, err := a.Node.MovementsPage(address, cursor, 128)
 		if err != nil {
+			if errors.Is(err, disk.ErrIndex) {
+				return errors.Join(api.ErrHistoryIndex, err)
+			}
 			return err
 		}
 		for _, row := range rows {
 			tx, err := a.Node.Transaction(row.ID)
 			if err != nil {
+				if errors.Is(err, disk.ErrIndex) {
+					return errors.Join(api.ErrHistoryIndex, err)
+				}
 				return err
 			}
 			raw, err := api.Marshal(tx)

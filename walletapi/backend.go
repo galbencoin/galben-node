@@ -2,6 +2,8 @@ package walletapi
 
 import "errors"
 
+var ErrHistoryIndex = errors.New("wallet history index is disabled")
+
 var ErrRejected = errors.New("transaction rejected")
 
 type Network struct {

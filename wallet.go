@@ -20,3 +20,13 @@ func (n *Node) WalletBackend() (api.Backend, error) {
 	}
 	return ledger.Adapter{Node: n.service.Ledger}, nil
 }
+
+// CompiledWalletNetwork returns the configured network identity without opening
+// storage, a node, or a transport. An unconfigured genesis is an error.
+func CompiledWalletNetwork() (api.Network, error) {
+	cfg, err := walletNetworkProfile()
+	if err != nil {
+		return api.Network{}, err
+	}
+	return api.Network{ChainID: cfg.ChainID, Genesis: cfg.GenesisBlockHash}, nil
+}

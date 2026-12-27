@@ -24,3 +24,7 @@ func compiledNetwork(consensus *TestnetConsensus) (protocol.NetworkConfig, []byt
 	}
 	return protocol.NetworkConfig{}, nil, errors.New("mainnet startup requires an approved genesis and calibrated difficulty")
 }
+
+func walletNetworkProfile() (protocol.NetworkConfig, error) {
+	return networks.Mainnet()
+}

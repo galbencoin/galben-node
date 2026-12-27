@@ -24,3 +24,7 @@ func compiledNetwork(consensus *TestnetConsensus) (protocol.NetworkConfig, []byt
 	}
 	return net, bootstrap.TestnetGenesis(), nil
 }
+
+func walletNetworkProfile() (protocol.NetworkConfig, error) {
+	return networks.Testnet()
+}
