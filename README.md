@@ -1,7 +1,18 @@
 # galben-node
 
-Public Go API for the Galben node. Local settings do not change consensus
-rules or select a different network.
+Public Go API for the Galben node. The module is `galben.org/node`. Local
+settings do not change consensus rules or select a different network.
+
+## Packages
+
+| Package | Purpose |
+| --- | --- |
+| `galben.org/node` | Node configuration, lifecycle, diagnostics and mining |
+| `galben.org/node/walletapi` | Types and backend interface for external wallets |
+| `galben.org/node/walletapi/ledger` | Wallet backend for a local ledger |
+| `cmd/genesis` | Command to create and verify genesis files |
+
+The packages below `internal` cannot be imported by external modules.
 
 ## Configuration and lifecycle
 
@@ -31,8 +42,17 @@ clock returns Unix seconds. Cancel the context to initiate shutdown or call
 same result. Data directories are network-specific beneath the configured
 base, and only one node can own each directory at a time.
 
+`OpenWithLogger` also accepts a `*slog.Logger` for diagnostics. A nil
+logger leaves the default logging of dependencies unchanged.
+
+`DefaultConfig` ignores `GALBEN_*` environment variables and `.env` files.
+`.env.example` is only a reference for the main settings and their defaults.
+Set the corresponding `Config` fields, or use the daemon flags.
+
 Build with `-tags testnet` to use the embedded testnet genesis. Mainnet
 startup is disabled until its genesis and difficulty are approved.
+`CompiledNetwork()` returns `mainnet` or `testnet`, and `ProtocolVersion` is
+the P2P protocol version.
 
 Set `cfg.P2P.ListenAddress` to a literal IPv4 or IPv6 address to bind TCP
 and QUIC to that address. The empty default selects both address families
@@ -59,23 +79,24 @@ verification status and example commands.
 Use `node.DefaultTestnetConsensus()` to obtain a separate copy of the
 difficulty parameters. Set `BaseDifficulty` above 1 and
 `DifficultyGrowthInterval` above 0. Call `params.Validate()` for a preflight
-check. `node.OpenWithConsensus(ctx, cfg, clock, logger, addresses, mdns, &params)`
-validates the settings again before opening the ledger. Passing nil uses
-the compiled defaults, as do the existing open functions. Mainnet rejects
+check. `node.OpenWithConsensus(ctx, cfg, clock, logger, addresses, mdns,
+&params)` validates the settings again before opening the ledger. Passing nil
+uses the compiled defaults, as do the existing open functions. Mainnet rejects
 every non-nil override, including values equal to the testnet defaults.
 
-Supply the same values to all test peers and on every restart. Use a new
-directory when changing rules. The settings do not change the genesis,
-ChainID or network identity. Peers can connect despite incompatible rules.
+Supply the same values to all test peers and on every restart. The database
+records both values, so opening an existing directory with other values fails.
+Use a new directory for each set of values. The settings do not change the
+genesis, ChainID or network identity. Peers can connect despite incompatible
+rules.
 
 ## Experimental testnet block rules
 
-Start with `rules, err := node.DefaultTestnetRules()`. Check the error,
-adjust the desired fields and call `rules.Validate()`. Pass the result
-by reference to
-`node.OpenWithRules(ctx, cfg, clock, logger, addresses, mdns, consensus, &rules)`.
-The last two arguments independently accept nil for compiled defaults.
-Mainnet rejects explicit overrides. Each node uses its own copy.
+Start with `rules, err := node.DefaultTestnetRules()`. Check the error, adjust
+the desired fields and call `rules.Validate()`. Pass the result by reference
+to `node.OpenWithRules(ctx, cfg, clock, logger, addresses, mdns, consensus,
+&rules)`. The last two arguments independently accept nil for compiled
+defaults. Mainnet rejects explicit overrides. Each node uses its own copy.
 
 `MinimumBlockInterval` is in seconds and `ASRWindow` counts ancestors.
 `StakeActivationHeight` sets the first mandatory deposit height.
@@ -83,9 +104,10 @@ Mainnet rejects explicit overrides. Each node uses its own copy.
 `MaxBlockSize` counts bytes and `MaxTransactionsPerBlock` includes reward
 payments and deposits. `MaxRecipientsPerTransaction` limits batch transfers.
 Use matching values across peers and restarts, with a fresh directory
-for each experiment. `BlockReconstructionTimeoutSeconds` controls local
-priority while reconstructing a compact block. See the daemon README
-for ranges and defaults.
+for each experiment. These rules are not stored in the database, so the node
+cannot detect a change on restart. `BlockReconstructionTimeoutSeconds`
+controls local priority while reconstructing a compact block. See the daemon
+README for ranges and defaults.
 
 ## Diagnostics
 
@@ -110,7 +132,9 @@ key. On Unix, its permissions must exclude group and other access. It is
 not encrypted; back it up securely. A node admits only one mining owner.
 
 `Mining.Ready()` requires synchronization with an accepted peer and healthy
-ledger state. The explicit offline exception is restricted to local-only
+ledger state, with no block pending activation. `Mining.WaitReason()` returns
+`pending_activation`, `node_maintenance` or `waiting_for_sync` while mining is
+not ready. The explicit offline exception is restricted to local-only
 testnet at height zero without transport connections. `Mining.Build()`
 returns an opaque job: send only `Challenge()` to the worker, check
 `Refresh()` before sending or accepting work, and pass the returned nonce to
@@ -118,28 +142,9 @@ returns an opaque job: send only `Challenge()` to the worker, check
 submits it locally. Results distinguish stale, rejected, invalid proof,
 pending activation and valid. Only the latter two are eligible for relay;
 a separate relay error does not invalidate a locally accepted block.
-Mandatory stake deposits are not supplied by this API.
-
-## Local development
-
-Go 1.27.4 is required. The service dependency is pinned to the published
-revision `v0.0.0-20261226225630-a47cc34d747a` and the compatible internal
-module revisions. For development against sibling checkouts, use a temporary
-Go workspace. Do not commit local workspace replacements to the independent
-modules.
-
-Run tests in both build modes:
-
-```sh
-go test -count=1 ./...
-go test -tags testnet -count=1 ./...
-go vet ./...
-```
-
-## License
-
-Released into the public domain under the Unlicense. See [LICENSE](LICENSE) for details.
-
+`MiningBuildCause(err)` converts a `Build` error into a stable category that
+is safe to log. Mandatory stake deposits are not supplied by this API. With
+the default rules `Build` therefore fails from height 11.
 
 ## Local wallet backend
 
@@ -153,3 +158,52 @@ The caller must finish wallet work and close the wallet before closing
 the node. A closed node refuses to provide a new backend. Transaction
 submission through the adapter is local admission only; network relay
 remains the host's responsibility.
+
+Use `CompiledWalletNetwork()` to obtain the ChainID and genesis hash of the
+compiled network without opening a node. It returns an error on mainnet while
+its genesis hash is not configured.
+
+## Genesis files
+
+The testnet genesis is embedded from `internal/bootstrap/testnet.genesis`, and
+its hash is set in `internal/networks/testnet.go`. Check it with the genesis
+command:
+
+```sh
+go run -tags testnet ./cmd/genesis verify --network testnet \
+  --input internal/bootstrap/testnet.genesis
+```
+
+`create` generates a genesis block for a network without a configured hash.
+Each build supports only its own network. The timestamp must be a multiple of
+the minimum block interval (300 seconds, or 10 in testnet). The command does
+not replace an existing output file and refuses to run if the genesis hash is
+already set. It signs with a new key that it does not save.
+
+After creating the file, set the hash printed by the command in
+`internal/networks`, rebuild and run `verify`. See
+[Generate Genesis Block](genesis_gen.md) for the complete commands.
+
+The mainnet genesis hash is currently empty, so `verify` and node startup fail
+in the default build. The file `internal/bootstrap/mainnet.genesis` is not
+embedded or used yet.
+
+## Local development
+
+Go 1.27.4 or later is required. `go.mod` pins the published revisions of the
+internal modules. For development against sibling checkouts, use a temporary
+Go workspace. Do not commit local workspace replacements to the independent
+modules.
+
+Run tests in both build modes:
+
+```sh
+go test -count=1 ./...
+go test -tags testnet -count=1 ./...
+go vet ./...
+go vet -tags testnet ./...
+```
+
+## License
+
+Released into the public domain under the Unlicense. See [LICENSE](LICENSE) for details.
