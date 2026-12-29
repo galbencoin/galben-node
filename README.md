@@ -84,11 +84,15 @@ check. `node.OpenWithConsensus(ctx, cfg, clock, logger, addresses, mdns,
 uses the compiled defaults, as do the existing open functions. Mainnet rejects
 every non-nil override, including values equal to the testnet defaults.
 
-Supply the same values to all test peers and on every restart. The database
-records both values, so opening an existing directory with other values fails.
-Use a new directory for each set of values. The settings do not change the
-genesis, ChainID or network identity. Peers can connect despite incompatible
-rules.
+The compiled testnet defaults are base difficulty 10 and a growth interval
+of 105,120 blocks. Supply the same values to all peers and on every restart.
+The database records both values, so opening an existing directory with
+different values fails. For any consensus change, including migration from
+the previous default of 1,000, prepare a separate network with a distinct
+ChainID, a new signed genesis and empty data directories. Update the embedded
+genesis and matching network constants together before building. Overrides
+alone leave the network identity unchanged, so peers with incompatible
+rules can still connect.
 
 ## Experimental testnet block rules
 
@@ -103,11 +107,11 @@ defaults. Mainnet rejects explicit overrides. Each node uses its own copy.
 `StakeLockBlocks` sets the delay before each deposit becomes spendable.
 `MaxBlockSize` counts bytes and `MaxTransactionsPerBlock` includes reward
 payments and deposits. `MaxRecipientsPerTransaction` limits batch transfers.
-Use matching values across peers and restarts, with a fresh directory
-for each experiment. These rules are not stored in the database, so the node
-cannot detect a change on restart. `BlockReconstructionTimeoutSeconds`
-controls local priority while reconstructing a compact block. See the daemon
-README for ranges and defaults.
+Use matching values across peers and restarts. Follow the network isolation
+requirements above for consensus changes. These rules are not stored in the
+database, so the node cannot detect a change on restart.
+`BlockReconstructionTimeoutSeconds` controls local priority while reconstructing
+a compact block. See the daemon README for ranges and defaults.
 
 ## Diagnostics
 

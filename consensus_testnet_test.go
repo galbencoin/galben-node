@@ -23,7 +23,7 @@ import (
 
 func TestConsensusBounds(t *testing.T) {
 	defaults, err := DefaultTestnetConsensus()
-	if err != nil || defaults != (TestnetConsensus{1000, 105120}) {
+	if err != nil || defaults != (TestnetConsensus{10, 105120}) {
 		t.Fatal(defaults, err)
 	}
 	for _, p := range []TestnetConsensus{defaults, {2, 1}, {math.MaxUint64, math.MaxUint64}} {
@@ -132,7 +132,7 @@ func TestConsensusBuildValidateRestart(t *testing.T) {
 	c.DataDir = t.TempDir()
 	c.P2P.Port = freePort(t)
 	standard := open(c, nil)
-	if TestnetConsensus(standard.service.Ledger.View().Config().Consensus) != (TestnetConsensus{1000, 105120}) {
+	if TestnetConsensus(standard.service.Ledger.View().Config().Consensus) != (TestnetConsensus{10, 105120}) {
 		t.Fatal("custom consensus leaked into defaults")
 	}
 	if r := standard.service.Ledger.Submit(raw); !errors.Is(r.Err, pow.ErrTarget) {

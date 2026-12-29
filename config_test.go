@@ -35,7 +35,7 @@ func TestConfigConversion(t *testing.T) {
 		ListenAddress:                   "127.0.0.1",
 		LocalOnly:                       protocol.CompiledNetworkMode == protocol.TestNetwork,
 		Port:                            28445,
-		MemoryMiB:                       600,
+		MemoryMiB:                       900,
 		UploadMiBPerSecond:              8,
 		DownloadMiBPerSecond:            16,
 		MaxPeers:                        90,
