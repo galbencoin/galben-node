@@ -6,6 +6,7 @@ import (
 
 	core "galben.org/node/internal/ledger"
 	"galben.org/node/internal/storage/disk"
+	"galben.org/node/internal/transaction"
 	"galben.org/node/internal/validation"
 	api "galben.org/node/walletapi"
 )
@@ -39,13 +40,33 @@ func (a Adapter) ActiveHash(height uint64) ([64]byte, error) {
 	return a.Node.ActiveHash(height)
 }
 
+// The history can change between two reads.
+const movementAttempts = 8
+
+// Movements restarts if the history changes during the scan, so visit can
+// receive a movement twice. Compare the tip before and after the call.
 func (a Adapter) Movements(address api.Address, visit func(api.Movement) error) error {
+	var err error
+	for range movementAttempts {
+		if err = a.movements(address, visit); !errors.Is(err, errHistoryChanged) {
+			break
+		}
+	}
+	return err
+}
+
+var errHistoryChanged = errors.New("movement history changed during the scan")
+
+func (a Adapter) movements(address api.Address, visit func(api.Movement) error) error {
 	var cursor *disk.MovementCursor
 	for {
 		rows, next, err := a.Node.MovementsPage(address, cursor, 128)
 		if err != nil {
 			if errors.Is(err, disk.ErrIndex) {
 				return errors.Join(api.ErrHistoryIndex, err)
+			}
+			if errors.Is(err, disk.ErrCursorExpired) {
+				return errors.Join(errHistoryChanged, err)
 			}
 			return err
 		}
@@ -82,8 +103,9 @@ func (a Adapter) Submit(raw []byte) error {
 	if r.Status == validation.Valid || r.Status == validation.PendingFunding || r.Status == validation.Duplicate {
 		return nil
 	}
-	// A closed ledger has not evaluated the transaction.
-	if errors.Is(r.Err, disk.ErrClosed) {
+	// A closed ledger has not evaluated the transaction, and a timestamp ahead
+	// of the clock can be accepted later.
+	if errors.Is(r.Err, disk.ErrClosed) || errors.Is(r.Err, transaction.ErrTimestamp) {
 		return r.Err
 	}
 	if r.Status == validation.Invalid {
