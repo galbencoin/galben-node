@@ -136,7 +136,8 @@ key. On Unix, its permissions must exclude group and other access. It is
 not encrypted; back it up securely. A node admits only one mining owner.
 
 `Mining.Ready()` requires synchronization with an accepted peer and healthy
-ledger state, with no block pending activation. `Mining.WaitReason()` returns
+ledger state, with no block pending activation. Remote tips that cannot be
+verified only stop it for a limited time. `Mining.WaitReason()` returns
 `pending_activation`, `node_maintenance` or `waiting_for_sync` while mining is
 not ready. The explicit offline exception is restricted to local-only
 testnet at height zero without transport connections. `Mining.Build()`
