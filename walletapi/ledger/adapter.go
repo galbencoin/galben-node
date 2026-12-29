@@ -82,6 +82,10 @@ func (a Adapter) Submit(raw []byte) error {
 	if r.Status == validation.Valid || r.Status == validation.PendingFunding || r.Status == validation.Duplicate {
 		return nil
 	}
+	// A closed ledger has not evaluated the transaction.
+	if errors.Is(r.Err, disk.ErrClosed) {
+		return r.Err
+	}
 	if r.Status == validation.Invalid {
 		return errors.Join(api.ErrRejected, r.Err)
 	}
