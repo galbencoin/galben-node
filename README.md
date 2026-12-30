@@ -92,7 +92,8 @@ the previous default of 1,000, prepare a separate network with a distinct
 ChainID, a new signed genesis and empty data directories. Update the embedded
 genesis and matching network constants together before building. Overrides
 alone leave the network identity unchanged, so peers with incompatible
-rules can still connect.
+rules can still connect. They disconnect after exchanging a block that one
+of them rejects.
 
 The minimum payment of 0.0001 GLB per recipient is one of these consensus
 changes. Earlier testnet chains may contain smaller payments, which current
