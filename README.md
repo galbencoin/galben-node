@@ -131,12 +131,14 @@ again. Plan the memory of the host for these permanent costs:
 | Data | Live memory |
 | --- | ---: |
 | Each account with a balance | About 128 bytes |
-| Each block header | About 3.1 KiB |
+| Each block header | About 0.5 KiB |
+| Each distinct block producer key | About 2.8 KiB |
 
-One million accounts take about 122 MiB. Headers add about 315 MiB per year
-with one block every 300 seconds, and about 9.2 GiB per year with one every
-10 seconds. With its default settings, the Go runtime can use about twice the
-live memory. Set `GOMEMLIMIT` to make it collect garbage earlier.
+One million accounts take about 122 MiB. Headers add about 51 MiB per year
+with one block every 300 seconds, and about 1.5 GiB per year with one every
+10 seconds. Blocks signed with the same key share a single copy of it. With
+its default settings, the Go runtime can use about twice the live memory. Set
+`GOMEMLIMIT` to make it collect garbage earlier.
 
 Validating and activating a block needs more memory for a short time. In a
 local test, a 249 MiB block that opened 1.9 million accounts took the process
