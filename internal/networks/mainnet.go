@@ -7,7 +7,6 @@ import (
 	"errors"
 
 	"galben.org/node/internal/block"
-	"galben.org/node/internal/poas/pow"
 	"galben.org/node/internal/protocol"
 )
 
@@ -15,9 +14,13 @@ const (
 	MainnetChainID          = "ff51500b4ccc587c6ec893b9b4cff5488d46ed51bd45699feca5776e53f9daff"
 	MainnetGenesisBlockHash = ""
 
-	// Functional defaults only. Review and calibrate before production.
-	MainnetBaseDifficulty           = pow.BaseDifficulty
-	MainnetDifficultyGrowthInterval = pow.DifficultyGrowthInterval
+	// Calibrated so that one home PC can keep the chain moving at launch. Four
+	// CPU cores at 3.3 MH/s each need 76 seconds on average, within the
+	// 300-second block interval. The difficulty doubles after about one year
+	// and never adjusts to the hash rate. Changing either value after launch
+	// requires a coordinated consensus upgrade.
+	MainnetBaseDifficulty           = 1_000_000_000
+	MainnetDifficultyGrowthInterval = 105_120
 )
 
 func NewMainnet(id block.ChainID, hash [block.HashSize]byte) (protocol.NetworkConfig, error) {
