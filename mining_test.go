@@ -1,3 +1,5 @@
+// Signing seed, payout address and categories of mining errors.
+
 package node
 
 import (

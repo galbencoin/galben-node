@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Verification of the embedded testnet genesis.
+
 package main
 
 import (

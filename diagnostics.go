@@ -20,12 +20,15 @@ func CompiledNetwork() string {
 	return "mainnet"
 }
 
+// MempoolStats summarizes the local pool. PendingBytes belongs to transfers
+// that wait for funds.
 type MempoolStats struct {
 	Transactions            int
 	UsedBytes, PendingBytes uint64
 	Revision                uint64
 }
 
+// ConnectionInfo describes one transport connection.
 type ConnectionInfo struct {
 	Direction     string
 	RemoteAddress string
@@ -73,6 +76,7 @@ type Diagnostics struct {
 	MaintenanceError      string
 }
 
+// hashText returns an empty text for a missing hash.
 func hashText(hash [64]byte) string {
 	if hash == [64]byte{} {
 		return ""
@@ -85,6 +89,8 @@ func (n *Node) Diagnostics() Diagnostics {
 	return publicDiagnostics(n.service.Snapshot())
 }
 
+// publicDiagnostics converts the internal snapshot to types that external
+// modules can use.
 func publicDiagnostics(s service.Snapshot) Diagnostics {
 	d := Diagnostics{
 		Network: CompiledNetwork(), ProtocolVersion: ProtocolVersion, PeerID: s.PeerID,

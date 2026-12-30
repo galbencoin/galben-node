@@ -10,12 +10,15 @@ import (
 	"galben.org/node/internal/protocol"
 )
 
+// Identity of the test network. Both values are public and must match the
+// embedded genesis.
 const (
 	TestnetChainID = "cf7db4e559e6c84a099018bb4f5c9a6ad7072f156a958712a12e7c9d3f0cb378"
 
 	TestnetGenesisBlockHash = "97906ababc6740eb3055682da4508b780772c1ecfcb1cc6f60e5683c27a5e7f966e411529c90e36bc1aedcbd0151ea69e33219c99dea39148f27a26557e0c903"
 )
 
+// TestnetID decodes the chain ID.
 func TestnetID() (block.ChainID, error) {
 	var id block.ChainID
 
@@ -37,6 +40,7 @@ func TestnetID() (block.ChainID, error) {
 	return id, nil
 }
 
+// Testnet returns the validated configuration of the test network.
 func Testnet() (protocol.NetworkConfig, error) {
 	var hash [block.HashSize]byte
 

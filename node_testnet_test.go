@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Opening, closing and exclusive use of the data directory.
+
 package node
 
 import (

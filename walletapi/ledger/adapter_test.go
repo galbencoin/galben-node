@@ -1,3 +1,5 @@
+// Wallet backend: submission errors and history during tip changes.
+
 package ledger
 
 import (

@@ -1,5 +1,7 @@
 //go:build !testnet
 
+// Creation of a mainnet genesis file.
+
 package main
 
 import (

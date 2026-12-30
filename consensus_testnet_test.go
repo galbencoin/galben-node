@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Experimental difficulty: limits, mining and restart.
+
 package node
 
 import (

@@ -1,3 +1,5 @@
+// Public validation of seeds and mDNS in both profiles.
+
 package node
 
 import (

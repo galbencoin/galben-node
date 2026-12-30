@@ -1,3 +1,5 @@
+// File handling and arguments of the genesis command.
+
 package main
 
 import (

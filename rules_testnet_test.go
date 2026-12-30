@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Two nodes in one process with different rules.
+
 package node
 
 import (

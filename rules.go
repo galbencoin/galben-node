@@ -19,6 +19,8 @@ type TestnetRules struct {
 	BlockReconstructionTimeoutSeconds uint64
 }
 
+// DefaultTestnetRules returns a copy of the compiled testnet rules. It fails
+// in other builds.
 func DefaultTestnetRules() (TestnetRules, error) {
 	if _, err := testnetProfile(); err != nil {
 		return TestnetRules{}, err
@@ -26,6 +28,7 @@ func DefaultTestnetRules() (TestnetRules, error) {
 	return TestnetRules{BlockRules: BlockRules(block.DefaultRules()), BlockReconstructionTimeoutSeconds: p2p.BlockReconstructionTimeout}, nil
 }
 
+// Validate checks the range of every rule and the local timeout.
 func (r TestnetRules) Validate() error {
 	if _, err := testnetProfile(); err != nil {
 		return err

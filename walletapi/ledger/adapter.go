@@ -12,15 +12,20 @@ import (
 	api "galben.org/node/walletapi"
 )
 
+// Ledger is an alias that lets the host name the type.
 type Ledger = core.Ledger
+
+// Adapter implements walletapi.Backend with the ledger of a running node.
 type Adapter struct{ Node *Ledger }
 
+// Tip returns the active network and tip.
 func (a Adapter) Tip() (api.Tip, error) {
 	v := a.Node.View()
 	cfg := v.Config()
 	return api.Tip{Network: api.Network{ChainID: cfg.ChainID, Genesis: cfg.GenesisBlockHash}, Height: v.Height(), Hash: v.Tip()}, nil
 }
 
+// Account returns balances and history from a single view of the state.
 func (a Adapter) Account(address api.Address) (api.Account, error) {
 	v := a.Node.View()
 	x := v.Account(address)
@@ -33,6 +38,7 @@ func (a Adapter) Account(address api.Address) (api.Account, error) {
 	return api.Account{Available: x.AvailableBalance, Locked: x.LockedBalance, Immature: x.ImmatureBalance, LastTransfer: t.Timestamp, LastWithdrawal: w.Timestamp, NextBlock: next}, nil
 }
 
+// Reserve returns the units left in a genesis issuance.
 func (a Adapter) Reserve(id api.ID) (api.Amount, error) {
 	x, ok := a.Node.View().Reserve(id)
 	if !ok {
@@ -41,6 +47,7 @@ func (a Adapter) Reserve(id api.ID) (api.Amount, error) {
 	return x, nil
 }
 
+// ActiveHash returns the hash of the active block at a height.
 func (a Adapter) ActiveHash(height uint64) ([64]byte, error) {
 	return a.Node.ActiveHash(height)
 }
@@ -60,8 +67,10 @@ func (a Adapter) Movements(address api.Address, visit func(api.Movement) error) 
 	return err
 }
 
+// errHistoryChanged tells Movements to start again.
 var errHistoryChanged = errors.New("movement history changed during the scan")
 
+// movements goes through the complete history once, page by page.
 func (a Adapter) movements(address api.Address, visit func(api.Movement) error) error {
 	var cursor *disk.MovementCursor
 	for {

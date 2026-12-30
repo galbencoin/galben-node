@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Diagnostics of a running node.
+
 package node
 
 import (

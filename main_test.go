@@ -1,3 +1,5 @@
+// Setup shared by the tests of this package.
+
 package node
 
 import (

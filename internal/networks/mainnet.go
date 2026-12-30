@@ -10,6 +10,8 @@ import (
 	"galben.org/node/internal/protocol"
 )
 
+// Identity and difficulty of the production network. An empty genesis hash
+// means that the network has not been launched.
 const (
 	MainnetChainID          = "ff51500b4ccc587c6ec893b9b4cff5488d46ed51bd45699feca5776e53f9daff"
 	MainnetGenesisBlockHash = ""
@@ -23,6 +25,8 @@ const (
 	MainnetDifficultyGrowthInterval = 105_120
 )
 
+// NewMainnet builds a production configuration with the calibrated
+// difficulty.
 func NewMainnet(id block.ChainID, hash [block.HashSize]byte) (protocol.NetworkConfig, error) {
 	if MainnetBaseDifficulty <= 1 || MainnetDifficultyGrowthInterval == 0 {
 		return protocol.NetworkConfig{}, errors.New("configure mainnet difficulty parameters in internal/networks/mainnet.go")
@@ -34,6 +38,7 @@ func NewMainnet(id block.ChainID, hash [block.HashSize]byte) (protocol.NetworkCo
 	})
 }
 
+// MainnetID decodes the chain ID.
 func MainnetID() (block.ChainID, error) {
 	var id block.ChainID
 
@@ -55,6 +60,8 @@ func MainnetID() (block.ChainID, error) {
 	return id, nil
 }
 
+// Mainnet returns the configuration of the production network. It fails while
+// the genesis hash is empty.
 func Mainnet() (protocol.NetworkConfig, error) {
 	var hash [block.HashSize]byte
 

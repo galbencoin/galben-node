@@ -27,6 +27,7 @@ func (p TestnetConsensus) Validate() error {
 	return p.apply(&net)
 }
 
+// apply replaces the difficulty of a network and validates the result.
 func (p TestnetConsensus) apply(net *protocol.NetworkConfig) error {
 	net.Consensus = protocol.Consensus(p)
 	return net.Validate()

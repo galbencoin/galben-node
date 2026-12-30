@@ -1,3 +1,5 @@
+// Conversion between the public and the internal configuration.
+
 package node
 
 import (

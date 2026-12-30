@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Integrity of the embedded testnet genesis.
+
 package bootstrap
 
 import (

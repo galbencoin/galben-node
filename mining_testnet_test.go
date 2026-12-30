@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Mining on an isolated test network.
+
 package node
 
 import (

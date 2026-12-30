@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Notification of a node that stops by itself.
+
 package node
 
 import (

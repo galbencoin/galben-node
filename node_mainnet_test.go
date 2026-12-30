@@ -1,5 +1,7 @@
 //go:build !testnet
 
+// Mainnet startup must be rejected for now.
+
 package node_test
 
 import (

@@ -1,3 +1,5 @@
+// Funds available to an address in the next block.
+
 package ledger
 
 import (

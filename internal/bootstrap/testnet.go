@@ -17,10 +17,13 @@ import (
 //go:embed testnet.genesis
 var testnetGenesis []byte
 
+// TestnetGenesis returns a copy of the embedded genesis file.
 func TestnetGenesis() []byte {
 	return bytes.Clone(testnetGenesis)
 }
 
+// TestnetNetwork returns the network configuration after validating the
+// embedded genesis against it.
 func TestnetNetwork() (protocol.NetworkConfig, error) {
 	cfg, err := networks.Testnet()
 	if err != nil {
@@ -34,6 +37,7 @@ func TestnetNetwork() (protocol.NetworkConfig, error) {
 	return cfg, nil
 }
 
+// OpenTestnet opens a ledger for the test network without the P2P service.
 func OpenTestnet(c config.Config, fetch ledger.Fetch, clock func() uint64) (*ledger.Ledger, error) {
 	cfg, err := networks.Testnet()
 	if err != nil {

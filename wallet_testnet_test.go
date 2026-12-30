@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Relay of wallet transactions and its errors.
+
 package node
 
 import (

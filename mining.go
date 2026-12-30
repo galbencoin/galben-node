@@ -59,8 +59,12 @@ func (n *Node) OpenMining(address string, allowOffline bool) (*Mining, error) {
 	return &Mining{node: n, signer: signer, reward: reward, allowOffline: allowOffline}, nil
 }
 
+// miningSigner loads the signing seed of a data directory, or creates it on
+// first use.
 func miningSigner(dir string) (*identity.PrivateKey, error) {
 	path := filepath.Join(dir, "mining.seed")
+	// Lstat does not follow links, so a link in place of the file is
+	// rejected.
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
 		var seed [identity.SeedSize]byte
@@ -68,6 +72,8 @@ func miningSigner(dir string) (*identity.PrivateKey, error) {
 		if _, err := rand.Read(seed[:]); err != nil {
 			return nil, err
 		}
+		// Publish a complete file with a link. This never replaces an
+		// existing seed.
 		f, err := os.CreateTemp(dir, ".mining.seed-*")
 		if err != nil {
 			return nil, err
@@ -83,6 +89,7 @@ func miningSigner(dir string) (*identity.PrivateKey, error) {
 		if err := os.Remove(f.Name()); err != nil {
 			return nil, err
 		}
+		// Make the new directory entry durable before using the key.
 		if runtime.GOOS != "windows" {
 			d, err := os.Open(dir)
 			if err != nil {
@@ -97,6 +104,7 @@ func miningSigner(dir string) (*identity.PrivateKey, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Require a regular file of the exact size that only its owner can read.
 	if !info.Mode().IsRegular() || info.Size() != identity.SeedSize ||
 		runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
 		return nil, errors.New("invalid mining seed file")
@@ -106,6 +114,7 @@ func miningSigner(dir string) (*identity.PrivateKey, error) {
 		return nil, err
 	}
 	defer f.Close()
+	// The path could have changed after the first check.
 	opened, err := f.Stat()
 	if err != nil || !os.SameFile(info, opened) {
 		return nil, errors.New("invalid mining seed file")
@@ -115,6 +124,7 @@ func miningSigner(dir string) (*identity.PrivateKey, error) {
 	if _, err := io.ReadFull(f, seed[:]); err != nil {
 		return nil, err
 	}
+	// The file must end after the seed.
 	var extra [1]byte
 	if _, err := f.Read(extra[:]); err != io.EOF {
 		return nil, errors.New("invalid mining seed file")
@@ -122,6 +132,7 @@ func miningSigner(dir string) (*identity.PrivateKey, error) {
 	return identity.NewKeyFromSeed(seed), nil
 }
 
+// Ready reports whether a job can be built or completed now.
 func (m *Mining) Ready() bool {
 	return m.node.service.MiningReady(m.allowOffline)
 }
@@ -141,6 +152,8 @@ func (m *Mining) WaitReason() string {
 	return "waiting_for_sync"
 }
 
+// miningNotReadyError reports that the node stopped being ready before the
+// job was built.
 type miningNotReadyError struct{ cause string }
 
 func (e miningNotReadyError) Error() string { return "mining is not ready" }
@@ -180,6 +193,7 @@ type MiningJob struct {
 	used  bool
 }
 
+// Build creates a job for the next block. It does not supply stake deposits.
 func (m *Mining) Build() (*MiningJob, error) {
 	if cause := m.WaitReason(); cause != "" {
 		return nil, miningNotReadyError{cause}
@@ -191,16 +205,20 @@ func (m *Mining) Build() (*MiningJob, error) {
 	return &MiningJob{owner: m, job: j}, nil
 }
 
+// Challenge returns the header bytes that precede the nonce.
 func (j *MiningJob) Challenge() [2925]byte { return j.job.Challenge() }
 
+// Refresh reports whether the worker needs a new job.
 func (j *MiningJob) Refresh() bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.used || !j.owner.Ready() || j.owner.node.service.Ledger.Refresh(j.job)
 }
 
+// MiningStatus is the result of a completed job.
 type MiningStatus string
 
+// Possible results. Only the last two are blocks accepted by the ledger.
 const (
 	MiningStale             MiningStatus = "Stale"
 	MiningRejected          MiningStatus = "Rejected"
@@ -247,6 +265,8 @@ func (j *MiningJob) Complete(nonce [16]byte) MiningResult {
 	}
 	j.used = true
 	s := j.owner.node.service
+	// The node may have lost its synchronization while the worker was
+	// searching.
 	if !j.owner.Ready() {
 		return MiningResult{Status: MiningStale}
 	}
@@ -263,6 +283,7 @@ func (j *MiningJob) Complete(nonce [16]byte) MiningResult {
 	default:
 		return miningFailure(result)
 	}
+	// The frame starts with the block hash.
 	id := [64]byte(raw[:64])
 	return MiningResult{Status: status, BlockID: hex.EncodeToString(id[:]), RelayError: s.BroadcastBlock(id)}
 }

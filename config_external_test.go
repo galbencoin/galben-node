@@ -1,3 +1,5 @@
+// Public configuration, used as an external module would.
+
 package node_test
 
 import (

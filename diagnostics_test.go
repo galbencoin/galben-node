@@ -1,3 +1,5 @@
+// Conversion of the peer diagnostics.
+
 package node
 
 import (

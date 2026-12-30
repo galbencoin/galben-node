@@ -1,5 +1,7 @@
 //go:build !testnet
 
+// Calibrated difficulty of the production network.
+
 package networks
 
 import (

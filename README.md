@@ -14,6 +14,102 @@ settings do not change consensus rules or select a different network.
 
 The packages below `internal` cannot be imported by external modules.
 
+## Architecture
+
+`Node` is a facade. It converts the public configuration, selects the compiled network and starts one P2P service, which owns the ledger.
+
+```text
+host application (galben-daemon)
+  |
+  |  galben.org/node                 galben.org/node/walletapi
+  v                                         ^
+Node --> p2p/service --> ledger --> walletapi/ledger.Adapter --> galben-wallet
+           |               |
+           |               +-- validation, mempool, mining, storage/disk
+           +-- p2p/transport, p2p/gossip, p2p/discovery
+```
+
+### Flow
+
+| Operation | Path |
+| --- | --- |
+| Start | `OpenWithRules` -> validate settings -> `compiledNetwork` -> `service.OpenWithDiscovery` -> ledger, identity, host, listeners |
+| Receive a block | service -> `Ledger.Submit` -> validation -> storage -> new active state |
+| Mine | `Mining.Build` -> `Ledger.Build` -> worker -> `MiningJob.Complete` -> `Ledger.CompleteFresh` -> `BroadcastBlock` |
+| Pay | `WalletBackend().Submit` -> mempool, then `Node.BroadcastTransaction` -> gossip |
+| Stop | `Close` -> network -> ledger -> directory lock |
+
+### Ports and adapters
+
+| Port | Direction | Adapter |
+| --- | --- | --- |
+| `walletapi.Backend` | Outbound port of the wallet | `walletapi/ledger.Adapter`, over the ledger of the node |
+| `Pending(visit)` | Optional port of the wallet | The same adapter, over the mempool |
+| `clock func() uint64` | Outbound | System clock if nil |
+| `*slog.Logger` | Outbound | Supplied by the host |
+| `Node`, `Mining` and `MiningJob` methods | Inbound | `galben-daemon` connects them to the RPC server and the mining worker |
+
+### Network ports
+
+| Port | Protocol | Setting |
+| --- | --- | --- |
+| 28444 | UDP (QUIC v1) and TCP | `cfg.P2P.Port` and `cfg.P2P.ListenAddress` |
+| 5353 | UDP multicast | mDNS, testnet only, with `OpenWithDiscovery(..., true)` |
+
+The node does not open an RPC port. `galben-rpc` provides a local Unix socket for the daemon.
+
+### Example program
+
+Build this program with `-tags testnet`. It runs until Ctrl+C or until the node stops by itself.
+
+```go
+package main
+
+import (
+	"context"
+	"log"
+	"os"
+	"os/signal"
+	"time"
+
+	"galben.org/node"
+)
+
+func main() {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
+
+	cfg, err := node.DefaultConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
+	cfg.DataDir = "./data"
+	cfg.P2P.LocalOnly = true
+
+	n, err := node.Open(ctx, cfg, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	tick := time.NewTicker(10 * time.Second)
+	defer tick.Stop()
+	for running := true; running; {
+		select {
+		case <-ctx.Done():
+			running = false
+		case <-n.Stopped():
+			log.Print(n.StopError())
+			running = false
+		case <-tick.C:
+			d := n.Diagnostics()
+			log.Printf("%s height=%d peers=%d", d.State, d.Height, len(d.Peers))
+		}
+	}
+	if err := n.Close(); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
 ## Configuration and lifecycle
 
 Use a complete configuration returned by `DefaultConfig`, then override
@@ -246,6 +342,18 @@ After creating the file, set the hash printed by the command in
 The mainnet genesis hash is currently empty, so `verify` and node startup fail
 in the default build. The file `internal/bootstrap/mainnet.genesis` is not
 embedded or used yet.
+
+## Build
+
+The module is a library with one command. Build both profiles from this directory:
+
+```sh
+go build ./...
+go build -tags testnet ./...
+go build -tags testnet -o ./dist/galben-genesis ./cmd/genesis
+```
+
+Every module of the node must use the same `testnet` tag. To run a node, build `galbend` in `galben-daemon`.
 
 ## Local development
 

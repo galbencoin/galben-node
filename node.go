@@ -92,12 +92,16 @@ func OpenWithRules(ctx context.Context, c Config, clock func() uint64, logger *s
 		if err := selected.Validate(); err != nil {
 			return nil, err
 		}
+		// The timeout is a local setting, so it does not go into the network
+		// rules.
 		cfg.ReconstructionTimeout = time.Duration(selected.BlockReconstructionTimeoutSeconds) * time.Second
 	}
 	net, raw, err := compiledNetwork(consensus)
 	if err != nil {
 		return nil, err
 	}
+	// Keep the default rules implicit, so that both forms are the same
+	// network.
 	if rules != nil && selected.BlockRules != BlockRules(block.DefaultRules()) {
 		net.Rules = block.Rules(selected.BlockRules)
 	}
@@ -115,6 +119,8 @@ func OpenWithRules(ctx context.Context, c Config, clock func() uint64, logger *s
 		return nil, errors.Join(err, s.Close())
 	}
 	n := &Node{service: s, done: make(chan struct{}), stopped: make(chan struct{}), dataDir: dir, localOnly: cfg.P2P.LocalOnly}
+	// Follow the context and the ledger until the node closes. Either of them
+	// can end first.
 	go func() {
 		stopping := s.Ledger.Stopping()
 		for {
@@ -163,6 +169,7 @@ func (n *Node) Close() error {
 		return nil
 	}
 	n.once.Do(func() {
+		// Reject new mining and wallet owners before closing the service.
 		n.miningMu.Lock()
 		n.closing = true
 		n.miningMu.Unlock()
