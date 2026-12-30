@@ -30,6 +30,8 @@ const (
 	SeedSize = identity.SeedSize
 	MaxRecipients = transaction.MaxRecipientsPerTransaction
 	MaxValidity = transaction.MaxTransactionValidityBlocks
+	// MinimumPayment is the smallest amount per recipient, in minimum units.
+	MinimumPayment = transaction.MinimumPayment
 )
 
 func Key(seed [SeedSize]byte) *PrivateKey {
@@ -43,6 +45,7 @@ func Decode(s string) (Address, error) { return identity.DecodeAddress(s) }
 func Parse(s string) (Amount, error) { return monetary.ParseGLB(s) }
 func FromUnits(n *big.Int) (Amount, error) { return monetary.FromUnits(n) }
 func ValidFee(fee Amount) bool { return transaction.ValidFee(fee) }
+func ValidPayment(amount Amount) bool { return transaction.ValidPayment(amount) }
 func CheckHeight(next, until uint64) error { return transaction.CheckValidity(next, until) }
 func Marshal(tx Transaction) ([]byte, error) { return transaction.Marshal(tx) }
 func Unmarshal(raw []byte) (Transaction, error) { return transaction.Unmarshal(raw) }

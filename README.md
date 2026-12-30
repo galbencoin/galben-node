@@ -94,6 +94,10 @@ genesis and matching network constants together before building. Overrides
 alone leave the network identity unchanged, so peers with incompatible
 rules can still connect.
 
+The minimum payment of 0.0001 GLB per recipient is one of these consensus
+changes. Earlier testnet chains may contain smaller payments, which current
+nodes reject.
+
 ## Experimental testnet block rules
 
 Start with `rules, err := node.DefaultTestnetRules()`. Check the error, adjust
@@ -112,6 +116,28 @@ requirements above for consensus changes. These rules are not stored in the
 database, so the node cannot detect a change on restart.
 `BlockReconstructionTimeoutSeconds` controls local priority while reconstructing
 a compact block. See the daemon README for ranges and defaults.
+
+## Memory
+
+Each node keeps the whole active state in memory, and restarting loads it
+again. Plan the memory of the host for these permanent costs:
+
+| Data | Live memory |
+| --- | ---: |
+| Each account with a balance | About 128 bytes |
+| Each block header | About 3.1 KiB |
+
+One million accounts take about 122 MiB. Headers add about 315 MiB per year
+with one block every 300 seconds, and about 9.2 GiB per year with one every
+10 seconds. With its default settings, the Go runtime can use about twice the
+live memory. Set `GOMEMLIMIT` to make it collect garbage earlier.
+
+Validating and activating a block needs more memory for a short time. In a
+local test, a 249 MiB block that opened 1.9 million accounts took the process
+to more than 5 GiB. Leave a margin above the permanent state.
+
+The minimum payment of 0.0001 GLB per recipient makes it expensive to open
+many accounts at once. It does not limit the size of the state.
 
 ## Diagnostics
 
