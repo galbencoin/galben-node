@@ -17,6 +17,7 @@ import (
 	"galben.org/node/internal/poas/pow"
 	"galben.org/node/internal/protocol"
 	"galben.org/node/internal/state"
+	"galben.org/node/internal/storage/blockfile"
 	"galben.org/node/internal/storage/disk"
 	"galben.org/node/internal/validation"
 )
@@ -208,10 +209,32 @@ const (
 	MiningValid             MiningStatus = "Valid"
 )
 
+// MiningResult reports the local decision. Cause is a stable category that is
+// safe to log. It is set only when Status is MiningRejected.
 type MiningResult struct {
 	Status     MiningStatus
 	BlockID    string
+	Cause      string
 	RelayError error
+}
+
+// miningFailure classifies a candidate that the ledger did not accept.
+func miningFailure(r validation.Result) MiningResult {
+	switch {
+	case errors.Is(r.Err, ledger.ErrStaleMiningJob), errors.Is(r.Err, state.ErrParent):
+		// Another block can activate while this one is being signed.
+		return MiningResult{Status: MiningStale}
+	case errors.Is(r.Err, pow.ErrTarget):
+		return MiningResult{Status: MiningInvalidSolution}
+	case errors.Is(r.Err, disk.ErrClosed):
+		return MiningResult{Status: MiningRejected, Cause: "ledger_closed"}
+	case errors.Is(r.Err, disk.ErrUncertain):
+		return MiningResult{Status: MiningRejected, Cause: "storage_uncertain"}
+	case errors.Is(r.Err, validation.ErrCapacity), errors.Is(r.Err, disk.ErrLocalCapacity), errors.Is(r.Err, blockfile.ErrSpace):
+		return MiningResult{Status: MiningRejected, Cause: "resources"}
+	default:
+		return MiningResult{Status: MiningRejected, Cause: "candidate_rejected"}
+	}
 }
 
 // Complete consumes a job once. A locally validated pending candidate may be
@@ -224,18 +247,12 @@ func (j *MiningJob) Complete(nonce [16]byte) MiningResult {
 	}
 	j.used = true
 	s := j.owner.node.service
-	if !j.owner.Ready() || s.Ledger.Refresh(j.job) {
+	if !j.owner.Ready() {
 		return MiningResult{Status: MiningStale}
 	}
 	raw, result := s.Ledger.CompleteFresh(j.job, mining.Nonce(nonce), j.owner.signer)
-	if errors.Is(result.Err, ledger.ErrStaleMiningJob) {
-		return MiningResult{Status: MiningStale}
-	}
-	if errors.Is(result.Err, pow.ErrTarget) {
-		return MiningResult{Status: MiningInvalidSolution}
-	}
 	if result.Err != nil || len(raw) < 64 {
-		return MiningResult{Status: MiningRejected}
+		return miningFailure(result)
 	}
 	var status MiningStatus
 	switch result.Status {
@@ -244,7 +261,7 @@ func (j *MiningJob) Complete(nonce [16]byte) MiningResult {
 	case validation.Valid:
 		status = MiningValid
 	default:
-		return MiningResult{Status: MiningRejected}
+		return miningFailure(result)
 	}
 	id := [64]byte(raw[:64])
 	return MiningResult{Status: status, BlockID: hex.EncodeToString(id[:]), RelayError: s.BroadcastBlock(id)}

@@ -6,6 +6,11 @@ var ErrHistoryIndex = errors.New("wallet history index is disabled")
 
 var ErrRejected = errors.New("transaction rejected")
 
+// ErrUndetermined means that the timestamp is already used and the node cannot
+// tell whether this transaction or a later one was confirmed. It is not a
+// rejection. Synchronize the history before paying again.
+var ErrUndetermined = errors.New("transaction outcome undetermined")
+
 type Network struct {
 	ChainID [32]byte
 	Genesis [64]byte

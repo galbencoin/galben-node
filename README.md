@@ -36,11 +36,16 @@ if err != nil {
 defer n.Close()
 ```
 
+If the platform has no default data directory, for example in a service
+without `HOME`, `DefaultConfig` returns `ErrDefaultDir` with every other
+setting. Set `cfg.DataDir` and continue only for that error.
+
 Import `galben.org/node`. A nil clock uses the system clock; a supplied
 clock returns Unix seconds. Cancel the context to initiate shutdown or call
 `Close` directly to wait for cleanup. Repeated calls to `Close` return the
 same result. Data directories are network-specific beneath the configured
-base, and only one node can own each directory at a time.
+base, and only one node can own each directory at a time. A relative
+`DataDir` is resolved once, when the node opens.
 
 `OpenWithLogger` also accepts a `*slog.Logger` for diagnostics. A nil
 logger leaves the default logging of dependencies unchanged.
@@ -169,11 +174,15 @@ verified only stop it for a limited time. `Mining.WaitReason()` returns
 not ready. The explicit offline exception is restricted to local-only
 testnet at height zero without transport connections. `Mining.Build()`
 returns an opaque job: send only `Challenge()` to the worker, check
-`Refresh()` before sending or accepting work, and pass the returned nonce to
-`Complete()` once. Go checks freshness and proof, seals the block and
+`Refresh()` to know when to replace it, and pass the returned nonce to
+`Complete()` once. A mempool change makes `Refresh()` request a new job, but
+`Complete()` still accepts a solution for the old one until its activation
+time or a new tip. Go checks freshness and proof, seals the block and
 submits it locally. Results distinguish stale, rejected, invalid proof,
 pending activation and valid. Only the latter two are eligible for relay;
-a separate relay error does not invalidate a locally accepted block.
+a separate relay error does not invalidate a locally accepted block. A
+rejected result has a stable `Cause` that is safe to log: `ledger_closed`,
+`storage_uncertain`, `resources` or `candidate_rejected`.
 `MiningBuildCause(err)` converts a `Build` error into a stable category that
 is safe to log. Mandatory stake deposits are not supplied by this API. With
 the default rules `Build` therefore fails from height 11.
@@ -188,8 +197,19 @@ database or own the node lifecycle.
 
 The caller must finish wallet work and close the wallet before closing
 the node. A closed node refuses to provide a new backend. Transaction
-submission through the adapter is local admission only; network relay
-remains the host's responsibility.
+submission through the adapter is local admission only. The host announces
+the same bytes to the network with `n.BroadcastTransaction(raw)`, for
+example with the `Raw` field of a wallet record after `BroadcastTransfer`.
+It also admits a transaction that was not submitted before.
+
+| Error | Meaning |
+| --- | --- |
+| `walletapi.ErrRejected` | The node evaluated the transaction and rejected it |
+| `walletapi.ErrUndetermined` | Its timestamp is already used, and the node cannot find it in the active chain. The index may be disabled or pruned, or a later payment was confirmed. Synchronize before paying again |
+| `node.ErrRelayDeferred` | Only from `BroadcastTransaction`. The mempool holds the transaction, but no peer received it. Call it again with the same bytes |
+
+Retrying a transaction that is already confirmed returns no error if the
+transaction index is enabled.
 
 Use `CompiledWalletNetwork()` to obtain the ChainID and genesis hash of the
 compiled network without opening a node. It returns an error on mainnet while

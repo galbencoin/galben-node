@@ -1,6 +1,7 @@
 package node_test
 
 import (
+	"errors"
 	"math"
 	"net"
 	"os"
@@ -30,6 +31,31 @@ func TestPublicConfig(t *testing.T) {
 	}
 	if _, err := os.Stat(c.DataDir); !os.IsNotExist(err) {
 		t.Fatal("validation created a data directory", err)
+	}
+}
+
+func TestMissingDefaultDirectory(t *testing.T) {
+	want, err := node.DefaultConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"HOME", "USERPROFILE", "LOCALAPPDATA"} {
+		t.Setenv(name, "")
+	}
+	c, err := node.DefaultConfig()
+	if !errors.Is(err, node.ErrDefaultDir) {
+		t.Fatal(err)
+	}
+	want.DataDir = ""
+	if c != want {
+		t.Fatal("incomplete defaults", c, want)
+	}
+	if err := c.Validate(); err == nil {
+		t.Fatal("empty data directory accepted")
+	}
+	c.DataDir = t.TempDir()
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
 	}
 }
 

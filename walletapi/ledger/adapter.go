@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	core "galben.org/node/internal/ledger"
+	"galben.org/node/internal/state"
 	"galben.org/node/internal/storage/disk"
 	"galben.org/node/internal/transaction"
 	"galben.org/node/internal/validation"
@@ -76,6 +77,10 @@ func (a Adapter) movements(address api.Address, visit func(api.Movement) error) 
 				if errors.Is(err, disk.ErrIndex) {
 					return errors.Join(api.ErrHistoryIndex, err)
 				}
+				if errors.Is(err, disk.ErrMissing) {
+					// The block of this row left the active chain after the page was read.
+					return errors.Join(errHistoryChanged, err)
+				}
 				return err
 			}
 			raw, err := api.Marshal(tx)
@@ -108,6 +113,9 @@ func (a Adapter) Submit(raw []byte) error {
 	if errors.Is(r.Err, disk.ErrClosed) || errors.Is(r.Err, transaction.ErrTimestamp) {
 		return r.Err
 	}
+	if errors.Is(r.Err, state.ErrHistory) {
+		return a.confirmed(tx, r.Err)
+	}
 	if r.Status == validation.Invalid {
 		return errors.Join(api.ErrRejected, r.Err)
 	}
@@ -115,6 +123,22 @@ func (a Adapter) Submit(raw []byte) error {
 		return r.Err
 	}
 	return errors.New("transaction not admitted")
+}
+
+// confirmed accepts a retry of a transaction that is already in the active
+// chain. Any other one with a used timestamp has an unknown outcome, because
+// the index can be disabled or pruned.
+func (a Adapter) confirmed(tx api.Transaction, cause error) error {
+	ctx := api.Context{ChainID: a.Node.View().Config().ChainID}
+	id, err := ctx.Hash(tx)
+	if err != nil {
+		return err
+	}
+	_, err = a.Node.Transaction(id)
+	if errors.Is(err, disk.ErrIndex) || errors.Is(err, disk.ErrMissing) {
+		return errors.Join(api.ErrUndetermined, cause)
+	}
+	return err
 }
 
 // Pending visits an immutable snapshot of the local mempool.

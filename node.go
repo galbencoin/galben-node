@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -98,11 +99,20 @@ func OpenWithRules(ctx context.Context, c Config, clock func() uint64, logger *s
 	if rules != nil && selected.BlockRules != BlockRules(block.DefaultRules()) {
 		net.Rules = block.Rules(selected.BlockRules)
 	}
+	// Resolve the locked directory once. A later change of the working
+	// directory or of a link must not move the mining seed.
+	if cfg.DataDir, err = filepath.Abs(cfg.DataDir); err != nil {
+		return nil, err
+	}
 	s, err := service.OpenWithDiscovery(ctx, cfg, net, raw, clock, logger, seeds, mdns)
 	if err != nil {
 		return nil, err
 	}
-	n := &Node{service: s, done: make(chan struct{}), dataDir: cfg.Directory(net.Mode), localOnly: cfg.P2P.LocalOnly}
+	dir, err := filepath.EvalSymlinks(cfg.Directory(net.Mode))
+	if err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
+	n := &Node{service: s, done: make(chan struct{}), dataDir: dir, localOnly: cfg.P2P.LocalOnly}
 	go func() {
 		select {
 		case <-ctx.Done():

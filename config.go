@@ -2,6 +2,7 @@
 package node
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -59,10 +60,15 @@ type P2PConfig struct {
 	MempoolSync                     bool
 }
 
+// ErrDefaultDir indicates that the caller must supply a data directory.
+var ErrDefaultDir = config.ErrDefaultDir
+
 // DefaultConfig resolves platform defaults without opening files or sockets.
+// On ErrDefaultDir the other settings are valid. Set DataDir before using the
+// configuration.
 func DefaultConfig() (Config, error) {
 	c, err := config.Load(nil)
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrDefaultDir) {
 		return Config{}, err
 	}
 	return Config{
@@ -80,7 +86,7 @@ func DefaultConfig() (Config, error) {
 			MaxPendingMemoryMiB:           c.Validation.MaxPendingBlocksMemory / config.MiB,
 		},
 		P2P: P2PConfig(c.P2P),
-	}, nil
+	}, err
 }
 
 // Validate checks the complete configuration without opening files or sockets.

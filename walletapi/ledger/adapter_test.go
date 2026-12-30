@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"strconv"
 	"testing"
 
 	"galben.org/node/internal/block"
@@ -127,6 +128,216 @@ func TestMovementsDuringTipChange(t *testing.T) {
 	}
 	stop := errors.New("stop")
 	if err := (Adapter{l}).Movements(address, func(api.Movement) error { return stop }); !errors.Is(err, stop) {
+		t.Fatal(err)
+	}
+}
+
+type fixture struct {
+	key *identity.PrivateKey
+	g   *block.Block
+	net protocol.NetworkConfig
+	now uint64
+}
+
+func setup(t *testing.T) *fixture {
+	t.Helper()
+	chain := block.ChainID{1}
+	key := must(identity.GenerateKey())
+	g := must(genesis.CreateGenesisBlock(chain, 0, key))
+	net := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: chain, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 2, DifficultyGrowthInterval: 105120}}
+	return &fixture{key: key, g: g, net: net}
+}
+
+func (f *fixture) open(t *testing.T, dir string, index bool) *Ledger {
+	t.Helper()
+	flag := strconv.FormatBool(index)
+	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": dir, "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_TX_INDEX": flag, "GALBEN_ADDRESS_INDEX": flag}))
+	l := must(core.Open(c, f.net, must(f.g.MarshalBinary()), nil, func() uint64 { return f.now }))
+	t.Cleanup(func() { l.Close() })
+	return l
+}
+
+// mine activates one block and returns its frame.
+func (f *fixture) mine(t *testing.T, l *Ledger) []byte {
+	t.Helper()
+	job := must(l.Build(f.key.PublicKey(), identity.Address{99}, nil))
+	prefix := job.Challenge()
+	var nonce [16]byte
+	for i := uint64(0); ; i++ {
+		binary.BigEndian.PutUint64(nonce[8:], i)
+		hash := crypto.SHA3Sum512(append(prefix[:], nonce[:]...))
+		if bytes.Compare(hash[:], prefix[len(prefix)-block.TargetSize:]) < 0 {
+			break
+		}
+	}
+	raw, r := l.Complete(job, nonce, f.key)
+	if r.Status != validation.PendingActivation {
+		t.Fatal(r)
+	}
+	f.now += block.MinimumBlockInterval
+	if err := l.Process(); err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func (f *fixture) withdraw(ts uint64, address identity.Address) []byte {
+	ctx := f.g.Header.Context(f.net.ChainID)
+	tx := must(transaction.NewGenesisWithdrawal(ts, 20, must(ctx.Hash(f.g.Body[0])), transaction.Recipient{RecipientAddress: address, Amount: must(api.Parse("0.0001"))}))
+	return must(transaction.Marshal(tx))
+}
+
+func TestMovementsDuringReorganization(t *testing.T) {
+	f := setup(t)
+	l, other := f.open(t, t.TempDir(), true), f.open(t, t.TempDir(), true)
+	branch := [][]byte{f.mine(t, other), f.mine(t, other)}
+	address := identity.Address{5}
+	const count = 5
+	f.now = count
+	for ts := range uint64(count) {
+		if err := (Adapter{l}).Submit(f.withdraw(ts, address)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.mine(t, l)
+	f.now = 2 * block.MinimumBlockInterval
+	visits := 0
+	err := (Adapter{l}).Movements(address, func(m api.Movement) error {
+		if visits++; visits == 1 {
+			// The other branch has more work and none of these movements.
+			for _, raw := range branch {
+				if r := l.Submit(raw); r.Err != nil {
+					t.Fatal(r)
+				}
+			}
+			if l.View().Tip() != [64]byte(branch[1][:64]) {
+				t.Fatal("branch not adopted")
+			}
+		}
+		return nil
+	})
+	if err != nil || visits != 1 {
+		t.Fatal("scan not restarted", err, visits)
+	}
+	// The withdrawals return to the mempool and confirm on the new branch.
+	f.mine(t, l)
+	visits = 0
+	err = (Adapter{l}).Movements(address, func(m api.Movement) error {
+		if visits++; m.Height != 3 {
+			t.Fatal("movement outside the active chain", m.Height)
+		}
+		return nil
+	})
+	if err != nil || visits != count {
+		t.Fatal(err, visits)
+	}
+}
+
+func TestSubmitConfirmed(t *testing.T) {
+	for _, index := range []bool{true, false} {
+		f := setup(t)
+		f.now = 5
+		l := f.open(t, t.TempDir(), index)
+		a := Adapter{l}
+		first, last, unused := f.withdraw(1, identity.Address{5}), f.withdraw(3, identity.Address{5}), f.withdraw(2, identity.Address{5})
+		for _, raw := range [][]byte{first, last, first} {
+			if err := a.Submit(raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.mine(t, l)
+		for _, x := range []struct {
+			name      string
+			raw       []byte
+			confirmed bool
+		}{{"first", first, true}, {"last", last, true}, {"superseded", unused, false}} {
+			err := a.Submit(x.raw)
+			if errors.Is(err, api.ErrRejected) || errors.Is(err, api.ErrUndetermined) == (index && x.confirmed) || (err == nil) != (index && x.confirmed) {
+				t.Fatal(x.name, index, err)
+			}
+		}
+	}
+}
+
+func TestSubmitCapacity(t *testing.T) {
+	f := setup(t)
+	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_MEMPOOL_MIB": "1"}))
+	l := must(core.Open(c, f.net, must(f.g.MarshalBinary()), nil, func() uint64 { return f.now }))
+	defer l.Close()
+	ctx := f.g.Header.Context(f.net.ChainID)
+	// Payments without funds share a small part of the pool.
+	for ts := range uint64(50) {
+		tx := must(api.Payment(ts, 20, f.key.PublicKey(), []api.Recipient{{RecipientAddress: identity.Address{5}, Amount: must(api.Parse("1"))}}, must(api.Parse("0.00000001"))))
+		if err := ctx.Sign(tx, f.key); err != nil {
+			t.Fatal(err)
+		}
+		err := (Adapter{l}).Submit(must(api.Marshal(tx)))
+		if err == nil {
+			continue
+		}
+		if ts == 0 || !errors.Is(err, validation.ErrCapacity) || errors.Is(err, api.ErrRejected) || errors.Is(err, api.ErrUndetermined) {
+			t.Fatal(ts, err)
+		}
+		return
+	}
+	t.Fatal("mempool without a limit")
+}
+
+func TestReads(t *testing.T) {
+	f := setup(t)
+	f.now = 5
+	l := f.open(t, t.TempDir(), true)
+	a := Adapter{l}
+	address := identity.Address{5}
+	raw := f.withdraw(1, address)
+	if err := a.Submit(raw); err != nil {
+		t.Fatal(err)
+	}
+	var pending [][]byte
+	visit := func(raw []byte) error { pending = append(pending, raw); return nil }
+	if err := a.Pending(visit); err != nil || len(pending) != 1 || !bytes.Equal(pending[0], raw) {
+		t.Fatal(err, len(pending))
+	}
+	stop := errors.New("stop")
+	if err := a.Pending(func([]byte) error { return stop }); !errors.Is(err, stop) {
+		t.Fatal(err)
+	}
+	ctx := f.g.Header.Context(f.net.ChainID)
+	source := must(ctx.Hash(f.g.Body[0]))
+	before := must(a.Reserve(source))
+	mined := f.mine(t, l)
+	tip := must(a.Tip())
+	if tip.Height != 1 || tip.Hash != [64]byte(mined[:64]) || tip.Network != (api.Network{ChainID: f.net.ChainID, Genesis: f.g.Hash}) {
+		t.Fatal(tip)
+	}
+	if hash, err := a.ActiveHash(1); err != nil || hash != tip.Hash {
+		t.Fatal(hash, err)
+	}
+	if _, err := a.ActiveHash(2); err == nil {
+		t.Fatal("block above the tip")
+	}
+	amount := must(api.Parse("0.0001"))
+	if x := must(a.Account(address)); x.Available != amount || x.LastWithdrawal != 1 || x.LastTransfer != 0 {
+		t.Fatal(x)
+	}
+	if x := must(a.Account(identity.Address{6})); x != (api.Account{}) {
+		t.Fatal("unknown account", x)
+	}
+	if after := must(a.Reserve(source)); must(after.Add(amount)) != before {
+		t.Fatal(before, after)
+	}
+	if _, err := a.Reserve(api.ID{1}); err == nil {
+		t.Fatal("unknown issuance")
+	}
+	pending = nil
+	if err := a.Pending(visit); err != nil || len(pending) != 0 {
+		t.Fatal(err, len(pending))
+	}
+	l.BeginClose()
+	if err := a.Pending(visit); !errors.Is(err, disk.ErrClosed) {
+		t.Fatal(err)
+	}
+	if _, err := a.ActiveHash(1); !errors.Is(err, disk.ErrClosed) {
 		t.Fatal(err)
 	}
 }
