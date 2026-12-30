@@ -23,6 +23,8 @@ type Node struct {
 	localOnly             bool
 	miningMu              sync.Mutex
 	miningOpened, closing bool
+	stopped               chan struct{}
+	stopErr               error
 }
 
 // Open starts the compiled network with the supplied local configuration.
@@ -112,15 +114,46 @@ func OpenWithRules(ctx context.Context, c Config, clock func() uint64, logger *s
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
-	n := &Node{service: s, done: make(chan struct{}), dataDir: dir, localOnly: cfg.P2P.LocalOnly}
+	n := &Node{service: s, done: make(chan struct{}), stopped: make(chan struct{}), dataDir: dir, localOnly: cfg.P2P.LocalOnly}
 	go func() {
-		select {
-		case <-ctx.Done():
-			n.Close()
-		case <-n.done:
+		stopping := s.Ledger.Stopping()
+		for {
+			select {
+			case <-ctx.Done():
+				n.Close()
+				return
+			case <-n.done:
+				return
+			case <-stopping:
+				n.reportStop()
+				stopping = nil
+			}
 		}
 	}()
 	return n, nil
+}
+
+// reportStop ignores the shutdown that Close starts.
+func (n *Node) reportStop() {
+	n.miningMu.Lock()
+	defer n.miningMu.Unlock()
+	if n.closing {
+		return
+	}
+	n.stopErr = n.service.Ledger.MaintenanceError()
+	close(n.stopped)
+}
+
+// Stopped closes if the node stops working on its own, for example after a
+// write with an uncertain result. It stays open during a normal Close. The
+// owner must still call Close and open the node again to recover.
+func (n *Node) Stopped() <-chan struct{} { return n.stopped }
+
+// StopError returns the cause once Stopped is closed.
+func (n *Node) StopError() error {
+	n.miningMu.Lock()
+	defer n.miningMu.Unlock()
+	return n.stopErr
 }
 
 // Close stops network work and releases the ledger and directory lock.

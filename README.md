@@ -43,7 +43,9 @@ setting. Set `cfg.DataDir` and continue only for that error.
 Import `galben.org/node`. A nil clock uses the system clock; a supplied
 clock returns Unix seconds. Cancel the context to initiate shutdown or call
 `Close` directly to wait for cleanup. Repeated calls to `Close` return the
-same result. Data directories are network-specific beneath the configured
+same result. A storage write with an uncertain result also stops the node:
+`Stopped()` is then closed and `StopError()` returns the cause, but the host
+must still call `Close`. Data directories are network-specific beneath the configured
 base, and only one node can own each directory at a time. A relative
 `DataDir` is resolved once, when the node opens.
 
@@ -170,7 +172,8 @@ key. On Unix, its permissions must exclude group and other access. It is
 not encrypted; back it up securely. A node admits only one mining owner.
 
 `Mining.Ready()` requires synchronization with an accepted peer and healthy
-ledger state, with no block pending activation. Remote tips that cannot be
+ledger state, with no pending block that can replace the active tip: more
+work, or the same work and a greater height. Remote tips that cannot be
 verified only stop it for a limited time. `Mining.WaitReason()` returns
 `pending_activation`, `node_maintenance` or `waiting_for_sync` while mining is
 not ready. The explicit offline exception is restricted to local-only
@@ -195,7 +198,9 @@ the default rules `Build` therefore fails from height 11.
 implemented by the existing `walletapi/ledger` adapter. The adapter uses
 the ledger already owned by the running node. Its `Tip` returns the active
 network (ChainID and genesis), height and hash. It does not open another
-database or own the node lifecycle.
+database or own the node lifecycle. `Account.NextBlock` is the amount that
+the address can use in the next block. It includes the deposits that the
+block releases, which are still part of `Locked`.
 
 The caller must finish wallet work and close the wallet before closing
 the node. A closed node refuses to provide a new backend. Transaction

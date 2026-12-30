@@ -26,7 +26,11 @@ func (a Adapter) Account(address api.Address) (api.Account, error) {
 	x := v.Account(address)
 	t, _ := v.TransferHistory(address)
 	w, _ := v.WithdrawalHistory(address)
-	return api.Account{Available: x.AvailableBalance, Locked: x.LockedBalance, Immature: x.ImmatureBalance, LastTransfer: t.Timestamp, LastWithdrawal: w.Timestamp}, nil
+	next, err := api.FromUnits(v.NextFunds(address))
+	if err != nil {
+		return api.Account{}, err
+	}
+	return api.Account{Available: x.AvailableBalance, Locked: x.LockedBalance, Immature: x.ImmatureBalance, LastTransfer: t.Timestamp, LastWithdrawal: w.Timestamp, NextBlock: next}, nil
 }
 
 func (a Adapter) Reserve(id api.ID) (api.Amount, error) {

@@ -22,9 +22,13 @@ type Tip struct {
 	Hash [64]byte
 }
 
+// Account describes one address at the active tip. NextBlock is the amount that
+// a transaction in the next block can use: Available plus the deposits and
+// rewards released by then. A backend can leave it at zero.
 type Account struct {
 	Available, Locked, Immature Amount
 	LastTransfer, LastWithdrawal uint64
+	NextBlock Amount
 }
 
 type Movement struct {
