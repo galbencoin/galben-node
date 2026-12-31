@@ -7,9 +7,7 @@ import (
 	_ "embed"
 	"fmt"
 
-	"galben.org/node/internal/config"
 	"galben.org/node/internal/genesis"
-	"galben.org/node/internal/ledger"
 	"galben.org/node/internal/networks"
 	"galben.org/node/internal/protocol"
 )
@@ -35,14 +33,4 @@ func TestnetNetwork() (protocol.NetworkConfig, error) {
 	}
 
 	return cfg, nil
-}
-
-// OpenTestnet opens a ledger for the test network without the P2P service.
-func OpenTestnet(c config.Config, fetch ledger.Fetch, clock func() uint64) (*ledger.Ledger, error) {
-	cfg, err := networks.Testnet()
-	if err != nil {
-		return nil, err
-	}
-
-	return ledger.Open(c, cfg, TestnetGenesis(), fetch, clock)
 }

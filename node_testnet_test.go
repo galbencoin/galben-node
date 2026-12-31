@@ -160,7 +160,7 @@ func TestOpenWithLedgerLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l, err := ledger.Open(internal, net, bootstrap.TestnetGenesis(), nil, nil)
+	l, err := ledger.OpenWithLogger(internal, net, bootstrap.TestnetGenesis(), nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

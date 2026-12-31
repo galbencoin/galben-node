@@ -29,7 +29,7 @@ func TestNextBlockFunds(t *testing.T) {
 	net := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: chain, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 2, DifficultyGrowthInterval: 105120}}
 	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4"}))
 	now := uint64(0)
-	l := must(core.Open(c, net, must(g.MarshalBinary()), nil, func() uint64 { return now }))
+	l := must(core.OpenWithLogger(c, net, must(g.MarshalBinary()), nil, func() uint64 { return now }, nil))
 	defer l.Close()
 	a := Adapter{l}
 	address := identity.DeriveAddress(key.PublicKey())
@@ -45,7 +45,7 @@ func TestNextBlockFunds(t *testing.T) {
 				break
 			}
 		}
-		if _, r := l.Complete(job, nonce, key); r.Status != validation.PendingActivation {
+		if _, r := l.CompleteFresh(job, nonce, key); r.Status != validation.PendingActivation {
 			t.Fatal(r)
 		}
 		now += block.MinimumBlockInterval

@@ -45,7 +45,7 @@ func TestSubmitErrors(t *testing.T) {
 	g := must(genesis.CreateGenesisBlock(chain, 0, must(identity.GenerateKey())))
 	net := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: chain, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}
 	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4"}))
-	l := must(core.Open(c, net, must(g.MarshalBinary()), nil, func() uint64 { return 0 }))
+	l := must(core.OpenWithLogger(c, net, must(g.MarshalBinary()), nil, func() uint64 { return 0 }, nil))
 	defer l.Close()
 	ctx := g.Header.Context(chain)
 	withdrawal := func(source [48]byte, ts uint64) []byte {
@@ -71,7 +71,7 @@ func TestMovementsDuringTipChange(t *testing.T) {
 	net := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: chain, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 2, DifficultyGrowthInterval: 105120}}
 	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_TX_INDEX": "true", "GALBEN_ADDRESS_INDEX": "true"}))
 	now := uint64(1000)
-	l := must(core.Open(c, net, must(g.MarshalBinary()), nil, func() uint64 { return now }))
+	l := must(core.OpenWithLogger(c, net, must(g.MarshalBinary()), nil, func() uint64 { return now }, nil))
 	defer l.Close()
 	mine := func() {
 		t.Helper()
@@ -85,7 +85,7 @@ func TestMovementsDuringTipChange(t *testing.T) {
 				break
 			}
 		}
-		if _, r := l.Complete(job, nonce, key); r.Status != validation.PendingActivation {
+		if _, r := l.CompleteFresh(job, nonce, key); r.Status != validation.PendingActivation {
 			t.Fatal(r)
 		}
 		now += block.MinimumBlockInterval
@@ -154,7 +154,7 @@ func (f *fixture) open(t *testing.T, dir string, index bool) *Ledger {
 	t.Helper()
 	flag := strconv.FormatBool(index)
 	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": dir, "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_TX_INDEX": flag, "GALBEN_ADDRESS_INDEX": flag}))
-	l := must(core.Open(c, f.net, must(f.g.MarshalBinary()), nil, func() uint64 { return f.now }))
+	l := must(core.OpenWithLogger(c, f.net, must(f.g.MarshalBinary()), nil, func() uint64 { return f.now }, nil))
 	t.Cleanup(func() { l.Close() })
 	return l
 }
@@ -172,7 +172,7 @@ func (f *fixture) mine(t *testing.T, l *Ledger) []byte {
 			break
 		}
 	}
-	raw, r := l.Complete(job, nonce, f.key)
+	raw, r := l.CompleteFresh(job, nonce, f.key)
 	if r.Status != validation.PendingActivation {
 		t.Fatal(r)
 	}
@@ -264,7 +264,7 @@ func TestSubmitConfirmed(t *testing.T) {
 func TestSubmitCapacity(t *testing.T) {
 	f := setup(t)
 	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_MEMPOOL_MIB": "1"}))
-	l := must(core.Open(c, f.net, must(f.g.MarshalBinary()), nil, func() uint64 { return f.now }))
+	l := must(core.OpenWithLogger(c, f.net, must(f.g.MarshalBinary()), nil, func() uint64 { return f.now }, nil))
 	defer l.Close()
 	ctx := f.g.Header.Context(f.net.ChainID)
 	// Payments without funds share a small part of the pool.

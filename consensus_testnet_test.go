@@ -106,7 +106,7 @@ func TestConsensusBuildValidateRestart(t *testing.T) {
 			break
 		}
 	}
-	raw, result := l.Complete(job, nonce, key)
+	raw, result := l.CompleteFresh(job, nonce, key)
 	if result.Err != nil || len(raw) == 0 {
 		t.Fatal("custom target rejected", result)
 	}
