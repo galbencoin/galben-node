@@ -45,6 +45,7 @@ func (n *Node) BroadcastTransaction(raw []byte) error {
 		return err
 	}
 	err = n.service.BroadcastTransaction(tx)
+	n.logger.Debug("[node] Local transaction submitted", "bytes", len(raw), "relayed", err == nil)
 	switch {
 	case errors.Is(err, ErrRelayDeferred):
 		return err

@@ -145,7 +145,8 @@ must still call `Close`. Data directories are network-specific beneath the confi
 base, and only one node can own each directory at a time. A relative
 `DataDir` is resolved once, when the node opens.
 
-`OpenWithLogger` also accepts a `*slog.Logger` for diagnostics. A nil
+`OpenWithLogger` also accepts a `*slog.Logger` for diagnostics. Each message
+starts with the module that writes it, such as `[node]` or `[ledger]`. A nil
 logger leaves the default logging of dependencies unchanged.
 
 `DefaultConfig` ignores `GALBEN_*` environment variables and `.env` files.

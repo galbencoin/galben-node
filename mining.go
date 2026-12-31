@@ -51,10 +51,12 @@ func (n *Node) OpenMining(address string, allowOffline bool) (*Mining, error) {
 	if n.closing || n.miningOpened {
 		return nil, errors.New("mining signer unavailable")
 	}
+	_, missing := os.Lstat(filepath.Join(n.dataDir, "mining.seed"))
 	signer, err := miningSigner(n.dataDir)
 	if err != nil {
 		return nil, err
 	}
+	n.logger.Info("[node] Block signer ready", "created", errors.Is(missing, os.ErrNotExist), "allow_offline", allowOffline)
 	n.miningOpened = true
 	return &Mining{node: n, signer: signer, reward: reward, allowOffline: allowOffline}, nil
 }
@@ -219,6 +221,7 @@ func (j *MiningJob) Complete(nonce [16]byte) MiningResult {
 	}
 	raw, result := s.Ledger.CompleteFresh(j.job, mining.Nonce(nonce), j.owner.signer)
 	if result.Err != nil || len(raw) < 64 {
+		j.owner.node.logger.Debug("[node] Mined block not accepted", "status", result.Status.String(), "cause", ledger.Cause(result.Err))
 		return miningFailure(result)
 	}
 	var status MiningStatus

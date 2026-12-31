@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"galben.org/node/internal/block"
+	"galben.org/node/internal/ledger"
 	"galben.org/node/internal/p2p/service"
 )
 
@@ -24,6 +25,7 @@ type Node struct {
 	miningOpened, closing bool
 	stopped               chan struct{}
 	stopErr               error
+	logger                *slog.Logger
 }
 
 // Open starts the compiled network with the supplied local configuration.
@@ -109,6 +111,12 @@ func OpenWithRules(ctx context.Context, c Config, clock func() uint64, logger *s
 	if cfg.DataDir, err = filepath.Abs(cfg.DataDir); err != nil {
 		return nil, err
 	}
+	start, log := time.Now(), discard
+	if logger != nil {
+		log = logger.With("component", "node")
+	}
+	log.Debug("[node] Opening node", "network", CompiledNetwork(), "protocol", ProtocolVersion, "mempool_mib", cfg.MempoolMiB,
+		"signature_workers", cfg.Validation.MaxSignatureWorkers, "block_validations", cfg.Validation.MaxConcurrentBlockValidations)
 	s, err := service.OpenWithDiscovery(ctx, cfg, net, raw, clock, logger, seeds, mdns)
 	if err != nil {
 		return nil, err
@@ -117,7 +125,8 @@ func OpenWithRules(ctx context.Context, c Config, clock func() uint64, logger *s
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
-	n := &Node{service: s, done: make(chan struct{}), stopped: make(chan struct{}), dataDir: dir, localOnly: cfg.P2P.LocalOnly}
+	n := &Node{service: s, done: make(chan struct{}), stopped: make(chan struct{}), dataDir: dir, localOnly: cfg.P2P.LocalOnly, logger: log}
+	log.Debug("[node] Node open", "height", s.Ledger.View().Height(), "duration", time.Since(start).Round(time.Millisecond))
 	// Follow the context and the ledger until the node closes. Either of them
 	// can end first.
 	go func() {
@@ -146,6 +155,7 @@ func (n *Node) reportStop() {
 		return
 	}
 	n.stopErr = n.service.Ledger.MaintenanceError()
+	n.logger.Error("[node] Node stopped by itself; close it and open it again", "cause", ledger.Cause(n.stopErr))
 	close(n.stopped)
 }
 
@@ -172,7 +182,9 @@ func (n *Node) Close() error {
 		n.miningMu.Lock()
 		n.closing = true
 		n.miningMu.Unlock()
+		start := time.Now()
 		n.closeErr = n.service.Close()
+		n.logger.Debug("[node] Node released", "duration", time.Since(start).Round(time.Millisecond))
 		close(n.done)
 	})
 	return n.closeErr
