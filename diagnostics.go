@@ -37,10 +37,14 @@ type ConnectionInfo struct {
 // PeerInfo describes transport connections to one peer. Compatible means
 // that the status exchange accepted the peer's chain ID and genesis.
 // An absent AnnouncedHeight means no accepted status, not height zero.
+//
+// Direction is Outbound if this node opened any of the connections, and
+// Inbound otherwise.
 type PeerInfo struct {
 	ID                string
 	Connections       []ConnectionInfo
 	Inbound, Outbound int
+	Direction         string
 	Compatible        bool
 	AnnouncedHeight   *uint64
 	AnnouncedTip      string
@@ -48,8 +52,20 @@ type PeerInfo struct {
 	LatencyMeasured   bool
 }
 
+// PeerCounts adds up the compatible peers. Each one counts once, so Connected
+// is the sum of the other two.
+type PeerCounts struct{ Connected, Inbound, Outbound int }
+
+// StorageInfo describes the retained history. EarliestHeight is the first
+// block whose body is available from there to the tip.
+type StorageInfo struct{ PruneGiB, EarliestHeight uint64 }
+
 // SyncProgress contains local synchronization observations and remote claims.
 // AnnouncedTargetHeight is only meaningful when Target is nonempty.
+//
+// The last three fields summarize it for a person, and are nil while unknown.
+// Percent goes from 0 to 100, and only the Synced state reaches 100. The speed
+// is the average of the last minute. The target is a claim of the peers.
 type SyncProgress struct {
 	Target, Dependency                     string
 	AnnouncedTargetHeight, ValidatedHeight uint64
@@ -57,6 +73,8 @@ type SyncProgress struct {
 	State, Error                           string
 	Sources                                []string
 	NextRetry                              time.Time
+	Percent, BlocksPerSecond               *float64
+	RemainingSeconds                       *uint64
 }
 
 // Diagnostics is a read-only snapshot. Hashes are hexadecimal, addresses are
@@ -73,6 +91,8 @@ type Diagnostics struct {
 	State                 string
 	Progress              SyncProgress
 	Peers                 []PeerInfo
+	PeerCounts            PeerCounts
+	Storage               StorageInfo
 	MaintenanceError      string
 }
 
@@ -105,7 +125,9 @@ func publicDiagnostics(s service.Snapshot) Diagnostics {
 			LinkedHeight: s.Progress.LinkedHeight, LocalHeight: s.Progress.LocalHeight,
 			State: string(s.Progress.State), NextRetry: s.Progress.NextRetry,
 			Sources: make([]string, 0, len(s.Progress.Sources)),
+			Percent: s.Estimate.Percent, BlocksPerSecond: s.Estimate.BlocksPerSecond, RemainingSeconds: s.Estimate.RemainingSeconds,
 		},
+		Storage: StorageInfo{PruneGiB: s.PruneGiB, EarliestHeight: s.Earliest},
 	}
 	if s.MaintenanceError != nil {
 		d.MaintenanceError = s.MaintenanceError.Error()
@@ -117,12 +139,21 @@ func publicDiagnostics(s service.Snapshot) Diagnostics {
 		d.Progress.Sources = append(d.Progress.Sources, id.String())
 	}
 	for _, p := range s.Peers {
-		info := PeerInfo{ID: p.ID, Inbound: p.Inbound, Outbound: p.Outbound, Compatible: p.Compatible,
+		info := PeerInfo{ID: p.ID, Inbound: p.Inbound, Outbound: p.Outbound, Direction: "Inbound", Compatible: p.Compatible,
 			Latency: p.Latency, LatencyMeasured: p.LatencyMeasured, Connections: make([]ConnectionInfo, 0, len(p.Connections))}
+		if p.Outbound != 0 {
+			info.Direction = "Outbound"
+		}
 		if p.Compatible {
 			height := p.AnnouncedHeight
 			info.AnnouncedHeight = &height
 			info.AnnouncedTip = hashText(p.AnnouncedTip)
+			d.PeerCounts.Connected++
+			if p.Outbound != 0 {
+				d.PeerCounts.Outbound++
+			} else {
+				d.PeerCounts.Inbound++
+			}
 		}
 		for _, c := range p.Connections {
 			info.Connections = append(info.Connections, ConnectionInfo(c))

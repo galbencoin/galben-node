@@ -38,6 +38,19 @@ const (
 	MaxValidity = transaction.MaxTransactionValidityBlocks
 	// MinimumPayment is the smallest amount per recipient, in minimum units.
 	MinimumPayment = transaction.MinimumPayment
+	// Fee limits of a payment or a deposit, in minimum units.
+	MinimumFee = transaction.MinimumFee
+	MaximumFee = transaction.MaximumFee
+)
+
+// Operation codes returned by Transaction.TypeCode.
+const (
+	TypeTransfer = transaction.TypeTransfer
+	TypeFeePayment = transaction.TypeFeePayment
+	TypeBlockSubsidy = transaction.TypeBlockSubsidy
+	TypeStakeDeposit = transaction.TypeStakeDeposit
+	TypeGenesisWithdrawal = transaction.TypeGenesisWithdrawal
+	TypeBatchTransfer = transaction.TypeBatchTransfer
 )
 
 // Key derives the signing key from a seed and clears its copy of the seed.

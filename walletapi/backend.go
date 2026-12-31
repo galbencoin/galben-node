@@ -56,3 +56,33 @@ type Backend interface {
 	Movements(Address, func(Movement) error) error
 	Submit([]byte) error
 }
+
+// ErrChanged reports that the active chain left the state that a query was
+// reading. Repeat the whole query.
+var ErrChanged = errors.New("active chain changed during the query")
+
+// The following interfaces are optional. A wallet detects each one with a type
+// assertion.
+
+// SnapshotBackend pins every read to one immutable view of the chain. Submit
+// and the optional mempool still use the current state.
+type SnapshotBackend interface {
+	Snapshot() (Backend, error)
+}
+
+// GenesisBackend lists the genesis issuances that still hold funds.
+type GenesisBackend interface {
+	Issuances(visit func(ID, Amount) error) error
+}
+
+// HistoryBackend returns the first height whose block bodies are available. It
+// is zero if the history is complete.
+type HistoryBackend interface {
+	EarliestHeight() (uint64, error)
+}
+
+// RangeBackend reads the movements of an address from a height, so that a
+// wallet does not read its whole history again after each block.
+type RangeBackend interface {
+	MovementsFrom(address Address, height uint64, visit func(Movement) error) error
+}

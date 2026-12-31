@@ -13,6 +13,7 @@ require (
 	galben.org/node/internal/monetary v1.0.1-0.20261230231404-92ba7b7ca69c
 	galben.org/node/internal/p2p v1.0.1-0.20261231110345-68d94df1f7ae
 	galben.org/node/internal/p2p/service v1.0.1-0.20261231202832-866676870b83
+	galben.org/node/internal/poas/pos v1.0.1-0.20261231110128-bfffc92498e7
 	galben.org/node/internal/poas/pow v1.0.1-0.20261231110121-4976bda9fba9
 	galben.org/node/internal/protocol v1.0.1-0.20261231110221-a9b93eb49032
 	galben.org/node/internal/state v1.0.1-0.20261231202316-759ca82b29b4
@@ -35,7 +36,6 @@ require (
 	galben.org/node/internal/p2p/sync v1.0.1-0.20261231202351-a6d24aeb94c9 // indirect
 	galben.org/node/internal/p2p/transport v1.0.1-0.20261231202537-14918cdab9e9 // indirect
 	galben.org/node/internal/poas/asr v1.0.1-0.20261231110254-32e85bacf5c8 // indirect
-	galben.org/node/internal/poas/pos v1.0.1-0.20261231110128-bfffc92498e7 // indirect
 	galben.org/node/internal/storage/memory v1.0.1-0.20261231202128-ff2bad692fc3 // indirect
 	github.com/DataDog/zstd v1.5.7 // indirect
 	github.com/RaduBerinde/axisds v0.1.0 // indirect

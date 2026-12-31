@@ -132,6 +132,18 @@ if err != nil {
 defer n.Close()
 ```
 
+`Validate` returns a `*node.FieldError` with the name of the wrong setting, a
+stable code and its limit. It never contains the rejected value.
+
+`OpenWithOptions(ctx, cfg, node.Options{...})` accepts every optional setting:
+the clock, the logger, the testnet seeds and discovery, the experimental
+profiles and a `Progress` function. The other open functions are shortcuts.
+`Progress` receives a stage, the units already processed and their total, which
+is zero while it is unknown. The stages are `StageOpeningStorage`,
+`StageRestoringState`, `StageRebuildingIndexes`, `StageRecoveringBlocks` and
+`StageStartingNetwork`. The calls must return promptly. Cancelling the context
+interrupts any stage, and the next start continues or repeats it.
+
 If the platform has no default data directory, for example in a service
 without `HOME`, `DefaultConfig` returns `ErrDefaultDir` with every other
 setting. Set `cfg.DataDir` and continue only for that error.
@@ -259,6 +271,13 @@ successful RTT measurement when available. Snapshots contain independent
 copies and can be read concurrently with connection changes and shutdown.
 Transport and chain are sampled independently.
 
+`Progress.Percent`, `BlocksPerSecond` and `RemainingSeconds` summarize the
+synchronization, and are nil while unknown. The percentage is 100 only in the
+`Synced` state, and the speed is the average of the last minute. `Direction` is
+`Outbound` if this node opened any of the connections to the peer. `PeerCounts`
+counts each compatible peer once. `Storage` contains the prune budget and the
+first height whose blocks are available.
+
 ## Local mining
 
 `ValidateMiningAddress(address)` validates a canonical payout address without
@@ -287,8 +306,15 @@ a separate relay error does not invalidate a locally accepted block. A
 rejected result has a stable `Cause` that is safe to log: `ledger_closed`,
 `storage_uncertain`, `resources` or `candidate_rejected`.
 `MiningBuildCause(err)` converts a `Build` error into a stable category that
-is safe to log. Mandatory stake deposits are not supplied by this API. With
-the default rules `Build` therefore fails from height 11.
+is safe to log.
+
+`Mining.Stake()` describes the deposit that the next block needs: the network,
+the parent, the key of the producer and the minimum amount, which is zero before
+the stake activation height. Its `Maximum` is the largest amount that any later
+block can need. The host asks a wallet to sign the deposit and passes it to
+`Build(node.SignedStake{Parent: ..., Raw: ...})`. A deposit is only valid on its
+own parent. If the tip changed, the error has the cause `parent_changed`. Without
+a deposit, `Build` fails from height 11 with the default rules.
 
 ## Local wallet backend
 
@@ -299,6 +325,19 @@ network (ChainID and genesis), height and hash. It does not open another
 database or own the node lifecycle. `Account.NextBlock` is the amount that
 the address can use in the next block. It includes the deposits that the
 block releases, which are still part of `Locked`.
+
+The adapter also implements the optional interfaces of `walletapi`, which a
+wallet detects with a type assertion:
+
+| Interface | Purpose |
+| --- | --- |
+| `SnapshotBackend` | Fixes every read to one immutable state, so a new block does not affect a query |
+| `GenesisBackend` | Lists the genesis issuances with funds |
+| `HistoryBackend` | Returns the first height whose blocks are available |
+| `RangeBackend` | Reads the movements of an address from a height |
+
+A query over a snapshot returns `walletapi.ErrChanged` if a reorganization
+removes the blocks that it needs.
 
 The caller must finish wallet work and close the wallet before closing
 the node. A closed node refuses to provide a new backend. Transaction

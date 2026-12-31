@@ -11,6 +11,8 @@ import (
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/ledger"
 	"galben.org/node/internal/p2p/service"
+	"galben.org/node/internal/storage/blockfile"
+	"galben.org/node/internal/storage/disk"
 )
 
 // Node owns a single P2P service and its ledger.
@@ -70,6 +72,45 @@ func OpenWithConsensus(ctx context.Context, c Config, clock func() uint64, logge
 // OpenWithRules also accepts a per-node testnet profile. Nil keeps the
 // compiled rules. No runtime rule is negotiated or written to disk.
 func OpenWithRules(ctx context.Context, c Config, clock func() uint64, logger *slog.Logger, addresses []string, mdns bool, consensus *TestnetConsensus, rules *TestnetRules) (*Node, error) {
+	return OpenWithOptions(ctx, c, Options{Clock: clock, Logger: logger, Bootstrap: addresses, MDNS: mdns, Consensus: consensus, Rules: rules})
+}
+
+// ErrSpace means that the free space of the volume is below MinFreeDiskGiB.
+var ErrSpace = blockfile.ErrSpace
+
+// Stages that an opening reports, in order. The ones without work are skipped.
+const (
+	StageOpeningStorage    = disk.StageOpening
+	StageRestoringState    = disk.StageRestoring
+	StageRebuildingIndexes = disk.StageIndexing
+	StageRecoveringBlocks  = disk.StageRecovering
+	StageStartingNetwork   = service.StageNetwork
+)
+
+// Options contains the optional settings of OpenWithOptions. The zero value
+// opens the compiled network with the system clock and no logger.
+type Options struct {
+	// Clock returns Unix seconds.
+	Clock  func() uint64
+	Logger *slog.Logger
+
+	// Bootstrap contains explicit seeds, and MDNS enables LAN discovery. Both
+	// are only for testnet, like the two profiles below.
+	Bootstrap []string
+	MDNS      bool
+	Consensus *TestnetConsensus
+	Rules     *TestnetRules
+
+	// Progress receives the advance of the opening: a stage, the units already
+	// processed and their total, which is zero while it is unknown. The calls
+	// are sequential and must return promptly.
+	Progress func(stage string, done, total uint64)
+}
+
+// OpenWithOptions starts a node. Cancelling the context during the opening
+// also stops a long recovery, which continues the next time.
+func OpenWithOptions(ctx context.Context, c Config, o Options) (*Node, error) {
+	logger, rules := o.Logger, o.Rules
 	if ctx == nil {
 		return nil, errors.New("nil node context")
 	}
@@ -80,10 +121,10 @@ func OpenWithRules(ctx context.Context, c Config, clock func() uint64, logger *s
 	if err != nil {
 		return nil, err
 	}
-	if err := ValidateMDNS(c.P2P, mdns); err != nil {
+	if err := ValidateMDNS(c.P2P, o.MDNS); err != nil {
 		return nil, err
 	}
-	seeds, err := NormalizeBootstrap(c.P2P, addresses)
+	seeds, err := NormalizeBootstrap(c.P2P, o.Bootstrap)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +138,7 @@ func OpenWithRules(ctx context.Context, c Config, clock func() uint64, logger *s
 		// rules.
 		cfg.ReconstructionTimeout = time.Duration(selected.BlockReconstructionTimeoutSeconds) * time.Second
 	}
-	net, raw, err := compiledNetwork(consensus)
+	net, raw, err := compiledNetwork(o.Consensus)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +158,7 @@ func OpenWithRules(ctx context.Context, c Config, clock func() uint64, logger *s
 	}
 	log.Debug("[node] Opening node", "network", CompiledNetwork(), "protocol", ProtocolVersion, "mempool_mib", cfg.MempoolMiB,
 		"signature_workers", cfg.Validation.MaxSignatureWorkers, "block_validations", cfg.Validation.MaxConcurrentBlockValidations)
-	s, err := service.OpenWithDiscovery(ctx, cfg, net, raw, clock, logger, seeds, mdns)
+	s, err := service.OpenWithProgress(ctx, cfg, net, raw, o.Clock, logger, seeds, o.MDNS, o.Progress)
 	if err != nil {
 		return nil, err
 	}

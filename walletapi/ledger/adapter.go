@@ -3,6 +3,7 @@ package ledger
 
 import (
 	"errors"
+	"fmt"
 
 	core "galben.org/node/internal/ledger"
 	"galben.org/node/internal/state"
@@ -18,16 +19,31 @@ type Ledger = core.Ledger
 // Adapter implements walletapi.Backend with the ledger of a running node.
 type Adapter struct{ Node *Ledger }
 
+// The adapter also implements every optional interface.
+var _ interface {
+	api.Backend
+	api.SnapshotBackend
+	api.GenesisBackend
+	api.HistoryBackend
+	api.RangeBackend
+} = Adapter{}
+
 // Tip returns the active network and tip.
-func (a Adapter) Tip() (api.Tip, error) {
-	v := a.Node.View()
+func (a Adapter) Tip() (api.Tip, error) { return tip(a.Node.View()) }
+
+// tip describes the position of a view.
+func tip(v *state.View) (api.Tip, error) {
 	cfg := v.Config()
 	return api.Tip{Network: api.Network{ChainID: cfg.ChainID, Genesis: cfg.GenesisBlockHash}, Height: v.Height(), Hash: v.Tip()}, nil
 }
 
 // Account returns balances and history from a single view of the state.
 func (a Adapter) Account(address api.Address) (api.Account, error) {
-	v := a.Node.View()
+	return account(a.Node.View(), address)
+}
+
+// account reads one address in a view.
+func account(v *state.View, address api.Address) (api.Account, error) {
 	x := v.Account(address)
 	t, _ := v.TransferHistory(address)
 	w, _ := v.WithdrawalHistory(address)
@@ -39,8 +55,11 @@ func (a Adapter) Account(address api.Address) (api.Account, error) {
 }
 
 // Reserve returns the units left in a genesis issuance.
-func (a Adapter) Reserve(id api.ID) (api.Amount, error) {
-	x, ok := a.Node.View().Reserve(id)
+func (a Adapter) Reserve(id api.ID) (api.Amount, error) { return reserve(a.Node.View(), id) }
+
+// reserve reads one issuance in a view.
+func reserve(v *state.View, id api.ID) (api.Amount, error) {
+	x, ok := v.Reserve(id)
 	if !ok {
 		return x, errors.New("unknown genesis issuance")
 	}
@@ -58,23 +77,41 @@ const movementAttempts = 8
 // Movements restarts if the history changes during the scan, so visit can
 // receive a movement twice. Compare the tip before and after the call.
 func (a Adapter) Movements(address api.Address, visit func(api.Movement) error) error {
+	return a.MovementsFrom(address, 0, visit)
+}
+
+// MovementsFrom is Movements without those below a height. If only new blocks
+// arrive, it continues from the last movement instead of starting again.
+func (a Adapter) MovementsFrom(address api.Address, height uint64, visit func(api.Movement) error) error {
+	from := height
 	var err error
-	for range movementAttempts {
-		if err = a.movements(address, visit); !errors.Is(err, errHistoryChanged) {
+	for attempt := 0; attempt < movementAttempts; attempt++ {
+		var last api.Movement
+		err = a.movements(address, from, func(m api.Movement) error {
+			last = api.Movement{Height: m.Height, Block: m.Block}
+			return visit(m)
+		})
+		if !errors.Is(err, errHistoryChanged) {
 			break
+		}
+		// While the last block is active, so are all the earlier ones.
+		if hash, e := a.Node.ActiveHash(last.Height); e != nil || hash != last.Block {
+			from = height
+		} else if last.Height > from {
+			from, attempt = last.Height, 0
 		}
 	}
 	return err
 }
 
-// errHistoryChanged tells Movements to start again.
-var errHistoryChanged = errors.New("movement history changed during the scan")
+// errHistoryChanged tells MovementsFrom to try again.
+var errHistoryChanged = fmt.Errorf("%w: movement history", api.ErrChanged)
 
-// movements goes through the complete history once, page by page.
-func (a Adapter) movements(address api.Address, visit func(api.Movement) error) error {
+// movements goes through the history once, page by page.
+func (a Adapter) movements(address api.Address, height uint64, visit func(api.Movement) error) error {
 	var cursor *disk.MovementCursor
 	for {
-		rows, next, err := a.Node.MovementsPage(address, cursor, 128)
+		rows, next, err := a.Node.MovementsPageFrom(address, height, cursor, 128)
 		if err != nil {
 			if errors.Is(err, disk.ErrIndex) {
 				return errors.Join(api.ErrHistoryIndex, err)

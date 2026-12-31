@@ -16,6 +16,20 @@ type (
 	// P2PConfig controls the transport, peer limits and synchronization
 	// budgets.
 	P2PConfig = config.P2P
+
+	// FieldError identifies the setting that Config.Validate rejected. It never
+	// contains the rejected value.
+	FieldError = config.FieldError
+)
+
+// Codes of FieldError.
+const (
+	CodeRequired     = config.CodeRequired
+	CodeBelowMinimum = config.CodeBelowMinimum
+	CodeAboveMaximum = config.CodeAboveMaximum
+	CodeOutOfRange   = config.CodeOutOfRange
+	CodeInvalid      = config.CodeInvalid
+	CodeTestnetOnly  = config.CodeTestnetOnly
 )
 
 // ErrDefaultDir indicates that the caller must supply a data directory.

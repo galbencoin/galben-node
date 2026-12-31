@@ -7,19 +7,23 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/identity"
 	"galben.org/node/internal/ledger"
 	"galben.org/node/internal/mining"
+	"galben.org/node/internal/poas/pos"
 	"galben.org/node/internal/poas/pow"
 	"galben.org/node/internal/protocol"
 	"galben.org/node/internal/state"
 	"galben.org/node/internal/storage/blockfile"
 	"galben.org/node/internal/storage/disk"
 	"galben.org/node/internal/storage/files"
+	"galben.org/node/internal/transaction"
 	"galben.org/node/internal/validation"
+	"galben.org/node/walletapi"
 )
 
 // ValidateMiningAddress checks the canonical payout address without opening data.
@@ -142,13 +146,70 @@ type MiningJob struct {
 	used  bool
 }
 
-// Build creates a job for the next block. It does not supply stake deposits.
-func (m *Mining) Build() (*MiningJob, error) {
+// StakeRequirement is what a deposit for the next block must sign. A zero
+// Amount means that the block needs no deposit.
+type StakeRequirement struct {
+	Network  walletapi.Network
+	Height   uint64
+	Parent   [64]byte
+	Producer walletapi.PublicKey
+	Amount   walletapi.Amount
+
+	// Maximum is the largest amount that any later block can need, because the
+	// subsidy never grows. It is the limit to authorize in advance.
+	Maximum walletapi.Amount
+}
+
+// Stake returns the requirement of the block after the active tip.
+func (m *Mining) Stake() (StakeRequirement, error) {
+	return stakeRequirement(m.node.service.Ledger.View(), m.signer.PublicKey())
+}
+
+// stakeRequirement applies the stake rule of a view to its next block.
+func stakeRequirement(v *state.View, producer identity.PublicKey) (StakeRequirement, error) {
+	cfg, height := v.Config(), v.Height()+1
+	activation := block.RulesFor(cfg).StakeActivationHeight
+	r := StakeRequirement{Network: walletapi.Network{ChainID: cfg.ChainID, Genesis: cfg.GenesisBlockHash}, Height: height, Parent: v.Tip(), Producer: producer}
+	var err error
+	if r.Amount, err = pos.RequiredStakeFrom(height, activation); err == nil {
+		r.Maximum, err = pos.RequiredStakeFrom(max(height, activation), activation)
+	}
+	return r, err
+}
+
+// SignedStake is an encoded deposit signed for the block after Parent.
+type SignedStake struct {
+	Parent [64]byte
+	Raw    []byte
+}
+
+// Build creates a job for the next block with the given deposits, which must
+// come from a single account. Without them, a block that needs stake fails.
+func (m *Mining) Build(stakes ...SignedStake) (*MiningJob, error) {
 	if cause := m.WaitReason(); cause != "" {
 		return nil, miningNotReadyError{cause}
 	}
-	j, err := m.node.service.Ledger.Build(m.signer.PublicKey(), m.reward, nil)
+	deposits := make([]*transaction.StakeDeposit, 0, len(stakes))
+	for _, s := range stakes {
+		tx, err := transaction.Unmarshal(s.Raw)
+		if err != nil {
+			return nil, err
+		}
+		deposit, ok := tx.(*transaction.StakeDeposit)
+		if !ok {
+			return nil, block.ErrFormat
+		}
+		deposits = append(deposits, deposit)
+	}
+	l := m.node.service.Ledger
+	j, err := l.Build(m.signer.PublicKey(), m.reward, deposits)
 	if err != nil {
+		// A deposit is only valid on its own parent, so another tip is not a
+		// failure of the candidate.
+		tip := l.View().Tip()
+		if slices.ContainsFunc(stakes, func(s SignedStake) bool { return s.Parent != tip }) {
+			return nil, miningNotReadyError{"parent_changed"}
+		}
 		return nil, err
 	}
 	return &MiningJob{owner: m, job: j}, nil
