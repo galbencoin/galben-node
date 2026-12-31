@@ -12,7 +12,8 @@ func TestDiagnosticSummary(t *testing.T) {
 	percent, speed, seconds := 12.5, 3.0, uint64(90)
 	d := publicDiagnostics(service.Snapshot{
 		PruneGiB: 5, Earliest: 1200,
-		Estimate: service.SyncEstimate{Percent: &percent, BlocksPerSecond: &speed, RemainingSeconds: &seconds},
+		Synchronized: true,
+		Estimate:     service.SyncEstimate{Percent: &percent, BlocksPerSecond: &speed, RemainingSeconds: &seconds},
 		Peers: []service.PeerInfo{
 			{ID: "in", Inbound: 2, Compatible: true},
 			{ID: "out", Outbound: 1, Compatible: true},
@@ -33,6 +34,9 @@ func TestDiagnosticSummary(t *testing.T) {
 	}
 	if p := d.Progress; *p.Percent != percent || *p.BlocksPerSecond != speed || *p.RemainingSeconds != seconds {
 		t.Fatal(p)
+	}
+	if !d.Synchronized || publicDiagnostics(service.Snapshot{}).Synchronized {
+		t.Fatal("wrong synchronization")
 	}
 	if p := publicDiagnostics(service.Snapshot{}).Progress; p.Percent != nil || p.BlocksPerSecond != nil || p.RemainingSeconds != nil {
 		t.Fatal("unknown values published", p)

@@ -272,8 +272,11 @@ copies and can be read concurrently with connection changes and shutdown.
 Transport and chain are sampled independently.
 
 `Progress.Percent`, `BlocksPerSecond` and `RemainingSeconds` summarize the
-synchronization, and are nil while unknown. The percentage is 100 only in the
-`Synced` state, and the speed is the average of the last minute. `Direction` is
+synchronization, and are nil while unknown. The percentage is 100 only while
+`Synchronized` is true, and the speed is the average of the last minute.
+`Synchronized` reports whether the node has the current chain, as far as its
+compatible peers know. Prefer it to `State`, which also changes while a new block
+waits for its activation time. `Direction` is
 `Outbound` if this node opened any of the connections to the peer. `PeerCounts`
 counts each compatible peer once. `Storage` contains the prune budget and the
 first height whose blocks are available.

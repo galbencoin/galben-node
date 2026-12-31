@@ -64,7 +64,7 @@ type StorageInfo struct{ PruneGiB, EarliestHeight uint64 }
 // AnnouncedTargetHeight is only meaningful when Target is nonempty.
 //
 // The last three fields summarize it for a person, and are nil while unknown.
-// Percent goes from 0 to 100, and only the Synced state reaches 100. The speed
+// Percent goes from 0 to 100, and only a synchronized node reaches 100. The speed
 // is the average of the last minute. The target is a claim of the peers.
 type SyncProgress struct {
 	Target, Dependency                     string
@@ -81,6 +81,10 @@ type SyncProgress struct {
 // multiaddresses and latency is the last measured round-trip duration.
 // Transport and ledger samples are independent, while the tip, height and
 // mempool belong to the same local publication boundary.
+//
+// Synchronized reports whether the node has the current chain, as far as its
+// compatible peers know. Without any, it is false. State is more detailed, but it
+// also changes while a new block waits for its activation time.
 type Diagnostics struct {
 	Network, PeerID       string
 	ProtocolVersion       int
@@ -89,6 +93,7 @@ type Diagnostics struct {
 	Height                uint64
 	Mempool               MempoolStats
 	State                 string
+	Synchronized          bool
 	Progress              SyncProgress
 	Peers                 []PeerInfo
 	PeerCounts            PeerCounts
@@ -117,7 +122,7 @@ func publicDiagnostics(s service.Snapshot) Diagnostics {
 		ListenAddresses: append([]string{}, s.ListenAddresses...),
 		ChainID:         hex.EncodeToString(s.ChainID[:]), Genesis: hashText(s.Genesis),
 		Tip: hashText(s.Chain.Tip), Height: s.Chain.Height,
-		Mempool: MempoolStats(s.Chain.Mempool), State: string(s.State),
+		Mempool: MempoolStats(s.Chain.Mempool), State: string(s.State), Synchronized: s.Synchronized,
 		Peers: make([]PeerInfo, 0, len(s.Peers)),
 		Progress: SyncProgress{
 			Target: hashText(s.Progress.Target), Dependency: hashText(s.Progress.Dependency),
