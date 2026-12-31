@@ -4,6 +4,7 @@ package walletapi
 import (
 	"io/fs"
 	"math/big"
+	"os"
 
 	"galben.org/node/internal/identity"
 	"galben.org/node/internal/monetary"
@@ -90,6 +91,10 @@ var (
 func PublishFile(path, prefix string, data []byte, replace bool) (published bool, err error) {
 	return files.Publish(path, prefix, data, replace)
 }
+
+// CreatePrivateFile creates an empty file that only its owner can access,
+// opened to append. If the file exists, the error matches fs.ErrExist.
+func CreatePrivateFile(path string) (*os.File, error) { return files.CreatePrivate(path) }
 
 // StatPrivateFile describes a regular file that only its owner can access,
 // without opening it or following links.

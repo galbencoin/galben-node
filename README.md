@@ -56,7 +56,7 @@ Node --> p2p/service --> ledger --> walletapi/ledger.Adapter --> galben-wallet
 | 28444 | UDP (QUIC v1) and TCP | `cfg.P2P.Port` and `cfg.P2P.ListenAddress` |
 | 5353 | UDP multicast | mDNS, testnet only, with `OpenWithDiscovery(..., true)` |
 
-The node does not open an RPC port. `galben-rpc` provides a local Unix socket for the daemon.
+The node does not open an RPC port. `galben-rpc` provides a local Unix socket for the daemon, or a named pipe on Windows.
 
 ### Example program
 
@@ -265,8 +265,9 @@ Transport and chain are sampled independently.
 opening data. After opening the node, `n.OpenMining(address, allowOffline)`
 explicitly loads or creates one dedicated block-signing seed in the locked
 network directory. The seed is not the P2P identity or the payout private
-key. On Unix, its permissions must exclude group and other access. It is
-not encrypted; back it up securely. A node admits only one mining owner.
+key. On Unix, its permissions must exclude group and other access. On
+Windows, only the current user, `SYSTEM` and `Administrators` can have access.
+It is not encrypted; back it up securely. A node admits only one mining owner.
 
 `Mining.Ready()` requires synchronization with an accepted peer and healthy
 ledger state, with no pending block that can replace the active tip: more
@@ -315,10 +316,10 @@ It also admits a transaction that was not submitted before.
 Retrying a transaction that is already confirmed returns no error if the
 transaction index is enabled.
 
-`walletapi.PublishFile`, `StatPrivateFile` and `ReadPrivateFile` give the
-wallet and the daemon the same atomic publication and permission checks that
-the node uses for its own keys. Rejected files match `ErrPrivateFile` or
-`ErrPrivateFileSize`.
+`walletapi.PublishFile`, `CreatePrivateFile`, `StatPrivateFile` and
+`ReadPrivateFile` give the wallet and the daemon the same atomic publication
+and permission checks that the node uses for its own keys. Rejected files
+match `ErrPrivateFile` or `ErrPrivateFileSize`.
 
 Use `CompiledWalletNetwork()` to obtain the ChainID and genesis hash of the
 compiled network without opening a node. It returns an error on mainnet while
