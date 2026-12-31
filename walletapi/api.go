@@ -2,10 +2,12 @@
 package walletapi
 
 import (
+	"io/fs"
 	"math/big"
 
 	"galben.org/node/internal/identity"
 	"galben.org/node/internal/monetary"
+	"galben.org/node/internal/storage/files"
 	"galben.org/node/internal/transaction"
 )
 
@@ -73,4 +75,29 @@ func Withdrawal(ts, until uint64, source ID, recipient Recipient) (*GenesisWithd
 // Deposit creates an unsigned stake deposit.
 func Deposit(pk PublicKey, amount, fee Amount) (*StakeDeposit, error) {
 	return transaction.NewStakeDeposit(pk, amount, fee)
+}
+
+// Errors of StatPrivateFile and ReadPrivateFile.
+var (
+	ErrPrivateFile = files.ErrPrivate
+	ErrPrivateFileSize = files.ErrSize
+)
+
+// PublishFile writes a complete private file and makes it visible in one step.
+// Without replace, an existing file is kept and the error matches
+// fs.ErrExist. The result reports whether path already holds the new data. If
+// it comes with an error, a power failure could still undo the publication.
+func PublishFile(path, prefix string, data []byte, replace bool) (published bool, err error) {
+	return files.Publish(path, prefix, data, replace)
+}
+
+// StatPrivateFile describes a regular file that only its owner can access,
+// without opening it or following links.
+func StatPrivateFile(path string) (fs.FileInfo, error) { return files.StatPrivate(path) }
+
+// ReadPrivateFile reads a complete private file of minimum to maximum bytes. It
+// also returns the identity of the file that it read. The caller must clear the
+// data.
+func ReadPrivateFile(path string, minimum, maximum int) ([]byte, fs.FileInfo, error) {
+	return files.ReadPrivate(path, minimum, maximum)
 }

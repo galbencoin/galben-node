@@ -4,10 +4,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"io"
+	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 
 	"galben.org/node/internal/block"
@@ -19,6 +18,7 @@ import (
 	"galben.org/node/internal/state"
 	"galben.org/node/internal/storage/blockfile"
 	"galben.org/node/internal/storage/disk"
+	"galben.org/node/internal/storage/files"
 	"galben.org/node/internal/validation"
 )
 
@@ -63,73 +63,20 @@ func (n *Node) OpenMining(address string, allowOffline bool) (*Mining, error) {
 // first use.
 func miningSigner(dir string) (*identity.PrivateKey, error) {
 	path := filepath.Join(dir, "mining.seed")
-	// Lstat does not follow links, so a link in place of the file is
-	// rejected.
-	info, err := os.Lstat(path)
-	if os.IsNotExist(err) {
-		var seed [identity.SeedSize]byte
-		defer clear(seed[:])
-		if _, err := rand.Read(seed[:]); err != nil {
-			return nil, err
+	seed, _, err := files.ReadPrivate(path, identity.SeedSize, identity.SeedSize)
+	if errors.Is(err, os.ErrNotExist) {
+		seed = make([]byte, identity.SeedSize)
+		if _, err = rand.Read(seed); err == nil {
+			// The new file must be durable before using the key. This never
+			// replaces an existing seed.
+			_, err = files.Publish(path, ".mining.seed-", seed, false)
 		}
-		// Publish a complete file with a link. This never replaces an
-		// existing seed.
-		f, err := os.CreateTemp(dir, ".mining.seed-*")
-		if err != nil {
-			return nil, err
-		}
-		defer os.Remove(f.Name())
-		_, writeErr := f.Write(seed[:])
-		if err = errors.Join(writeErr, f.Sync(), f.Close()); err != nil {
-			return nil, err
-		}
-		if err = os.Link(f.Name(), path); err != nil {
-			return nil, err
-		}
-		if err := os.Remove(f.Name()); err != nil {
-			return nil, err
-		}
-		// Make the new directory entry durable before using the key.
-		if runtime.GOOS != "windows" {
-			d, err := os.Open(dir)
-			if err != nil {
-				return nil, err
-			}
-			if err := errors.Join(d.Sync(), d.Close()); err != nil {
-				return nil, err
-			}
-		}
-		return identity.NewKeyFromSeed(seed), nil
 	}
+	defer clear(seed)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("mining seed file: %w", err)
 	}
-	// Require a regular file of the exact size that only its owner can read.
-	if !info.Mode().IsRegular() || info.Size() != identity.SeedSize ||
-		runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
-		return nil, errors.New("invalid mining seed file")
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	// The path could have changed after the first check.
-	opened, err := f.Stat()
-	if err != nil || !os.SameFile(info, opened) {
-		return nil, errors.New("invalid mining seed file")
-	}
-	var seed [identity.SeedSize]byte
-	defer clear(seed[:])
-	if _, err := io.ReadFull(f, seed[:]); err != nil {
-		return nil, err
-	}
-	// The file must end after the seed.
-	var extra [1]byte
-	if _, err := f.Read(extra[:]); err != io.EOF {
-		return nil, errors.New("invalid mining seed file")
-	}
-	return identity.NewKeyFromSeed(seed), nil
+	return identity.NewKeyFromSeed([identity.SeedSize]byte(seed)), nil
 }
 
 // Ready reports whether a job can be built or completed now.

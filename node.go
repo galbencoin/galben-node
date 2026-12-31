@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"galben.org/node/internal/block"
-	"galben.org/node/internal/config"
 	"galben.org/node/internal/p2p/service"
 )
 
@@ -42,7 +41,7 @@ func OpenWithLogger(ctx context.Context, c Config, clock func() uint64, logger *
 // NormalizeBootstrap validates and deduplicates explicit testnet seeds
 // without opening a node or changing local configuration.
 func NormalizeBootstrap(c P2PConfig, addresses []string) ([]string, error) {
-	return service.NormalizeBootstrap(config.P2P(c), addresses)
+	return service.NormalizeBootstrap(c, addresses)
 }
 
 // OpenWithBootstrap starts a node with optional explicit testnet seeds.
@@ -52,7 +51,7 @@ func OpenWithBootstrap(ctx context.Context, c Config, clock func() uint64, logge
 
 // ValidateMDNS validates optional LAN discovery without opening a node.
 func ValidateMDNS(c P2PConfig, enabled bool) error {
-	return service.ValidateMDNS(config.P2P(c), enabled)
+	return service.ValidateMDNS(c, enabled)
 }
 
 // OpenWithDiscovery starts a node with explicit seeds and optional testnet mDNS.
@@ -75,7 +74,7 @@ func OpenWithRules(ctx context.Context, c Config, clock func() uint64, logger *s
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cfg, err := c.internalConfig()
+	cfg, err := c.Resolve()
 	if err != nil {
 		return nil, err
 	}

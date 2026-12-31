@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"strconv"
 	"testing"
 
 	"galben.org/node/internal/block"
@@ -40,11 +39,18 @@ func must[T any](x T, err error) T {
 	return x
 }
 
+// testSettings returns small storage settings for a directory.
+func testSettings(dir string) config.Settings {
+	s, _ := config.Defaults()
+	s.DataDir, s.MinFreeDiskGiB, s.DBCacheMiB = dir, 0, 4
+	return s
+}
+
 func TestSubmitErrors(t *testing.T) {
 	chain := block.ChainID{1}
 	g := must(genesis.CreateGenesisBlock(chain, 0, must(identity.GenerateKey())))
 	net := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: chain, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}
-	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4"}))
+	c := must(testSettings(t.TempDir()).Resolve())
 	l := must(core.OpenWithLogger(c, net, must(g.MarshalBinary()), nil, func() uint64 { return 0 }, nil))
 	defer l.Close()
 	ctx := g.Header.Context(chain)
@@ -69,7 +75,9 @@ func TestMovementsDuringTipChange(t *testing.T) {
 	key := must(identity.GenerateKey())
 	g := must(genesis.CreateGenesisBlock(chain, 0, key))
 	net := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: chain, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 2, DifficultyGrowthInterval: 105120}}
-	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_TX_INDEX": "true", "GALBEN_ADDRESS_INDEX": "true"}))
+	settings := testSettings(t.TempDir())
+	settings.TxIndex, settings.AddressIndex = true, true
+	c := must(settings.Resolve())
 	now := uint64(1000)
 	l := must(core.OpenWithLogger(c, net, must(g.MarshalBinary()), nil, func() uint64 { return now }, nil))
 	defer l.Close()
@@ -152,8 +160,9 @@ func setup(t *testing.T) *fixture {
 
 func (f *fixture) open(t *testing.T, dir string, index bool) *Ledger {
 	t.Helper()
-	flag := strconv.FormatBool(index)
-	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": dir, "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_TX_INDEX": flag, "GALBEN_ADDRESS_INDEX": flag}))
+	settings := testSettings(dir)
+	settings.TxIndex, settings.AddressIndex = index, index
+	c := must(settings.Resolve())
 	l := must(core.OpenWithLogger(c, f.net, must(f.g.MarshalBinary()), nil, func() uint64 { return f.now }, nil))
 	t.Cleanup(func() { l.Close() })
 	return l
@@ -263,7 +272,9 @@ func TestSubmitConfirmed(t *testing.T) {
 
 func TestSubmitCapacity(t *testing.T) {
 	f := setup(t)
-	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_MEMPOOL_MIB": "1"}))
+	settings := testSettings(t.TempDir())
+	settings.MempoolMiB = 1
+	c := must(settings.Resolve())
 	l := must(core.OpenWithLogger(c, f.net, must(f.g.MarshalBinary()), nil, func() uint64 { return f.now }, nil))
 	defer l.Close()
 	ctx := f.g.Header.Context(f.net.ChainID)

@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"galben.org/node/internal/block"
-	"galben.org/node/internal/config"
 	"galben.org/node/internal/crypto"
 	"galben.org/node/internal/genesis"
 	"galben.org/node/internal/identity"
@@ -27,7 +26,7 @@ func TestNextBlockFunds(t *testing.T) {
 	key := must(identity.GenerateKey())
 	g := must(genesis.CreateGenesisBlock(chain, 0, key))
 	net := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: chain, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 2, DifficultyGrowthInterval: 105120}}
-	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4"}))
+	c := must(testSettings(t.TempDir()).Resolve())
 	now := uint64(0)
 	l := must(core.OpenWithLogger(c, net, must(g.MarshalBinary()), nil, func() uint64 { return now }, nil))
 	defer l.Close()

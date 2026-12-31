@@ -8,7 +8,7 @@ settings do not change consensus rules or select a different network.
 | Package | Purpose |
 | --- | --- |
 | `galben.org/node` | Node configuration, lifecycle, diagnostics and mining |
-| `galben.org/node/walletapi` | Types and backend interface for external wallets |
+| `galben.org/node/walletapi` | Types and backend interface for external wallets, and access to private files |
 | `galben.org/node/walletapi/ledger` | Wallet backend for a local ledger |
 | `cmd/genesis` | Command to create and verify genesis files |
 
@@ -313,6 +313,11 @@ It also admits a transaction that was not submitted before.
 
 Retrying a transaction that is already confirmed returns no error if the
 transaction index is enabled.
+
+`walletapi.PublishFile`, `StatPrivateFile` and `ReadPrivateFile` give the
+wallet and the daemon the same atomic publication and permission checks that
+the node uses for its own keys. Rejected files match `ErrPrivateFile` or
+`ErrPrivateFileSize`.
 
 Use `CompiledWalletNetwork()` to obtain the ChainID and genesis hash of the
 compiled network without opening a node. It returns an error on mainnet while

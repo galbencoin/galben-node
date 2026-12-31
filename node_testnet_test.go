@@ -152,7 +152,7 @@ func TestNodeLockWorker(t *testing.T) {
 
 func TestOpenWithLedgerLock(t *testing.T) {
 	c := testConfig(t)
-	internal, err := c.internalConfig()
+	internal, err := c.Resolve()
 	if err != nil {
 		t.Fatal(err)
 	}
