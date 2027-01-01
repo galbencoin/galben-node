@@ -36,4 +36,7 @@ vendor/
 .history/
 
 # Dist
-dist
+dist/vendor/
+/.history/
+
+/dist/
