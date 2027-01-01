@@ -14,7 +14,7 @@ import (
 // means that the network has not been launched.
 const (
 	MainnetChainID          = "ff51500b4ccc587c6ec893b9b4cff5488d46ed51bd45699feca5776e53f9daff"
-	MainnetGenesisBlockHash = ""
+	MainnetGenesisBlockHash = "4f3ce26256a08b93d89085798d4b480af3eb8109eaf804c8421e3bb4fa5ec462fdca2f1e4910c62a745b3beca0c131f1072f988fa8542af9328a2186a1c75313"
 
 	// Calibrated so that one home PC can keep the chain moving at launch. Four
 	// CPU cores at 3.3 MH/s each need 76 seconds on average, within the
