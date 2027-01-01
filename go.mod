@@ -12,7 +12,7 @@ require (
 	galben.org/node/internal/mining v1.0.1-0.20270101155758-e0c0d6dde7c5
 	galben.org/node/internal/monetary v1.0.1-0.20270101014800-dee34fb02609
 	galben.org/node/internal/p2p v1.0.1-0.20270101015331-b12f326ff3bf
-	galben.org/node/internal/p2p/service v1.0.1-0.20270101221121-8c8b6f92e7c9
+	galben.org/node/internal/p2p/service v1.0.1-0.20270101234100-23e0e492be25
 	galben.org/node/internal/poas/pos v1.0.1-0.20270101015115-afb91a1c3731
 	galben.org/node/internal/poas/pow v1.0.1-0.20270101015108-e02e7de79903
 	galben.org/node/internal/protocol v1.0.1-0.20270101015206-aecc7d5c8f42
@@ -30,11 +30,11 @@ require (
 	galben.org/node/internal/chain v1.0.1-0.20270101015159-5df84777b3e8 // indirect
 	galben.org/node/internal/mempool v1.0.1-0.20270101155748-a111091c30d6 // indirect
 	galben.org/node/internal/p2p/compact v1.0.1-0.20270101015414-14afe2cea3ae // indirect
-	galben.org/node/internal/p2p/discovery v1.0.1-0.20270101212858-8b1a03d9710f // indirect
+	galben.org/node/internal/p2p/discovery v1.0.1-0.20270101234009-47d68cc1fec3 // indirect
 	galben.org/node/internal/p2p/gossip v1.0.1-0.20270101155605-d2569b7614a8 // indirect
 	galben.org/node/internal/p2p/peers v1.0.1-0.20270101155747-d944d20062b1 // indirect
 	galben.org/node/internal/p2p/sync v1.0.1-0.20270101015447-a9fa0c1b5c39 // indirect
-	galben.org/node/internal/p2p/transport v1.0.1-0.20270101155812-76143b2d4b3a // indirect
+	galben.org/node/internal/p2p/transport v1.0.1-0.20270101234012-da8952715612 // indirect
 	galben.org/node/internal/poas/asr v1.0.1-0.20270101015239-91d5f38a94c1 // indirect
 	galben.org/node/internal/storage/memory v1.0.1-0.20270101015130-3a45d08c3f50 // indirect
 	github.com/DataDog/zstd v1.5.7 // indirect
@@ -115,7 +115,7 @@ require (
 	github.com/pbnjay/memory v0.0.0-20210728143218-7b4eea64cf58 // indirect
 	github.com/pion/datachannel v1.6.4 // indirect
 	github.com/pion/dtls/v3 v3.1.16 // indirect
-	github.com/pion/ice/v4 v4.4.11 // indirect
+	github.com/pion/ice/v4 v4.4.12 // indirect
 	github.com/pion/interceptor v0.1.54 // indirect
 	github.com/pion/logging v0.2.4 // indirect
 	github.com/pion/mdns/v2 v2.2.2 // indirect
