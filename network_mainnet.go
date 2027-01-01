@@ -23,10 +23,11 @@ func compiledNetwork(consensus *TestnetConsensus) (protocol.NetworkConfig, []byt
 	if consensus != nil {
 		return protocol.NetworkConfig{}, nil, errTestnetConsensus
 	}
-	if _, err := networks.Mainnet(); err != nil {
+	net, err := bootstrap.MainnetNetwork()
+	if err != nil {
 		return protocol.NetworkConfig{}, nil, err
 	}
-	return protocol.NetworkConfig{}, nil, errors.New("mainnet startup requires an approved genesis and calibrated difficulty")
+	return net, bootstrap.MainnetGenesis(), nil
 }
 
 // walletNetworkProfile returns the identity that a wallet needs.
