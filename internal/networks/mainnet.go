@@ -21,8 +21,8 @@ const (
 	// 300-second block interval. The difficulty doubles after about one year
 	// and never adjusts to the hash rate. Changing either value after launch
 	// requires a coordinated consensus upgrade.
-	MainnetBaseDifficulty           = 1_000_000_000
-	MainnetDifficultyGrowthInterval = 105_120
+	MainnetBaseDifficulty           = 50_000_000_000
+	MainnetDifficultyGrowthInterval = 52_560
 )
 
 // NewMainnet builds a production configuration with the calibrated
