@@ -14,6 +14,7 @@ import (
 	"galben.org/node/internal/identity"
 	"galben.org/node/internal/ledger"
 	"galben.org/node/internal/mining"
+	"galben.org/node/internal/p2p/service"
 	"galben.org/node/internal/poas/pos"
 	"galben.org/node/internal/poas/pow"
 	"galben.org/node/internal/protocol"
@@ -238,12 +239,14 @@ const (
 )
 
 // MiningResult reports the local decision. Cause is a stable category that is
-// safe to log. It is set only when Status is MiningRejected.
+// safe to log. It is set only when Status is MiningRejected. RelayCause is the
+// category of RelayError, and it is empty without an error.
 type MiningResult struct {
 	Status     MiningStatus
 	BlockID    string
 	Cause      string
 	RelayError error
+	RelayCause string
 }
 
 // miningFailure classifies a candidate that the ledger did not accept.
@@ -296,5 +299,9 @@ func (j *MiningJob) Complete(nonce [16]byte) MiningResult {
 	}
 	// The frame starts with the block hash.
 	id := [64]byte(raw[:64])
-	return MiningResult{Status: status, BlockID: hex.EncodeToString(id[:]), RelayError: s.BroadcastBlock(id)}
+	complete := MiningResult{Status: status, BlockID: hex.EncodeToString(id[:]), RelayError: s.BroadcastBlock(id)}
+	if complete.RelayError != nil {
+		complete.RelayCause = service.RelayCause(complete.RelayError)
+	}
+	return complete
 }
