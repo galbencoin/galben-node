@@ -5,6 +5,7 @@ package node
 import (
 	"errors"
 
+	"galben.org/node/internal/bootstrap"
 	"galben.org/node/internal/networks"
 	"galben.org/node/internal/protocol"
 )
